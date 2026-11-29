@@ -127,11 +127,15 @@ def transfer(R, log, wanted, pl, nf, now=None):
     active = bool(nf) and not finished and tot_b > 0 and done_b < tot_b
     idle = now - last_act if last_act else 0
     stalled = active and idle >= STALL_S
+    # 2026-11-28 (Dan): play_delta_pull.sh waits with "PAUSED - check space" when the pull would not fit on the disk
+    pz = [l for l in run.splitlines() if " PAUSED - check space" in l or " RESUMED - " in l]
+    paused = pz[-1][20:] if pz and " PAUSED - " in pz[-1] and not finished else ""
+    stalled = stalled or bool(paused)
     moving = active and not stalled and idle < 20
     if stalled:
         speed = 0.0
     eta_s = (tot_b - done_b) / speed if active and speed and speed > 1024 else None
-    ev = [l for l in run.splitlines() if re.search(r" (retry \d|FAILED|STALLED|NOT COMPLETE)", l)]
+    ev = [l for l in run.splitlines() if re.search(r" (retry \d|FAILED|STALLED|NOT COMPLETE|PAUSED|RESUMED)", l)]
     k, n = (int(nf[-1][0]), int(nf[-1][1])) if nf else (0, len(wanted))
     out = {"pct_b": round(100 * done_b / tot_b, 1) if tot_b else 0.0, "done_b": done_b, "tot_b": tot_b,
            "speed": speed, "eta_s": eta_s, "left": _left(eta_s) if eta_s is not None else "",
@@ -139,7 +143,7 @@ def transfer(R, log, wanted, pl, nf, now=None):
            "k": k, "n": n, "active": active, "moving": moving, "stalled": stalled, "idle_s": int(idle),
            "waiting_phone": stalled and bool(ev) and " retry " in run.strip().splitlines()[-1],
            "cur": {"name": cur[0], "done": cur[1], "size": cur[2], "pct": round(100 * cur[1] / cur[2], 1)} if cur and active else None,
-           "retries": sum(1 for l in ev if " retry " in l), "stalls": sum(1 for l in ev if " STALLED " in l),
+           "paused": paused, "retries": sum(1 for l in ev if " retry " in l), "stalls": sum(1 for l in ev if " STALLED " in l),
            "failed": sum(1 for l in ev if " FAILED " in l), "events": [l[11:] for l in ev[-6:]]}
     if ARGS.redact:   # file names stay off a screen anyone can see
         if out["cur"]:
@@ -233,7 +237,12 @@ def status():
     if not files_seen and "phase1 done" not in log:
         add("🗂️", "New files", 0, None, "listing the phone…")
     phone_steps = [st for st in steps if st["name"] != "iPad backup"]
-    complete = "phase1 done" in log or (files_seen and bool(phone_steps) and all(st["total"] and st["done"] >= st["total"] for st in phone_steps))
+    # 2026-11-26 (Dan: fix the old script): play_delta_pull.sh ends a failed pull with "phase1 done · NOT COMPLETE, KEEP
+    # PLUGGED IN"; other scripts read "phase1 done" as "ended", so the line stays, but it must never show SAFE here.
+    tail_run = log[log.rfind("phase1 start"):] if "phase1 start" in log else log
+    failed = "phase1 done · NOT COMPLETE" in tail_run
+    fail_line = next((l for l in reversed(tail_run.splitlines()) if "NOT COMPLETE" in l), "")
+    complete = not failed and ("phase1 done" in log or (files_seen and bool(phone_steps) and all(st["total"] and st["done"] >= st["total"] for st in phone_steps)))
     summary = {st["name"]: st["done"] for st in phone_steps if st["total"] is not None}
     if m:
         summary["Storage"] = m.group(1)
@@ -255,7 +264,7 @@ def status():
     pct = min(99.0, round(100 * done / total, 1))
     if xfer and xfer["tot_b"] and not complete:
         pct = min(99.9, xfer["pct_b"])   # while files copy, the big number is the share of bytes saved
-    return {"history": h, "last_done": last, "next": ARGS.next, "complete": complete, "summary": summary, "xfer": xfer,
+    return {"history": h, "last_done": last, "next": ARGS.next, "complete": complete, "failed": failed, "fail_line": fail_line[20:200], "summary": summary, "xfer": xfer,
             "title": "Saving a loved one's phone" if ARGS.redact else ARGS.title, "steps": steps, "pct": 100.0 if complete else pct, "updated": time.strftime("%-I:%M:%S %p"), "last_log": last}
 
 
@@ -292,6 +301,7 @@ background:radial-gradient(1200px 700px at 50% -10%,#10223a 0%,transparent 60%),
 .stat span{color:var(--dim);font-size:clamp(13px,3.6vw,15px)}
 .fine{color:var(--dim);font-family:var(--mono);font-size:clamp(12px,3.2vw,14px);line-height:1.6;margin-top:12px}
 .next{background:#3ddc9718;border:1px solid #3ddc97;border-radius:14px;padding:12px;font-size:clamp(17px,4.6vw,20px);margin-top:8px}
+body.failed .unplug{background:#e5484d;color:#fff}body.failed .logo{animation:none}
 body.finished .bar,body.finished #pct,body.finished .steps,body.finished .foot{display:none}body.finished .done{display:block}
 .done h2.secured{font-size:clamp(40px,13vw,84px);line-height:1.05;margin:.3em 0}
 .unplug{font-family:var(--mono);font-weight:800;font-size:clamp(44px,14vw,92px);line-height:1.05;letter-spacing:.04em;color:#0a0d14;background:#3ddc97;border-radius:18px;padding:.25em .2em;margin:.2em 0 .4em}
@@ -419,7 +429,8 @@ setInterval(frame,90);
 async function tick(){try{const r=await fetch('status.json',{cache:'no-store'});const j=await r.json();
  document.getElementById('title').textContent=j.complete?j.title.replace('saving','saved'):j.title;document.getElementById('pct').textContent=j.pct+'%';
  document.getElementById('bar').style.width=j.pct+'%';document.getElementById('upd').textContent='updated '+j.updated;
- document.body.classList.toggle('finished',!!j.complete);document.getElementById('next').innerHTML=j.next||'';
+ document.body.classList.toggle('finished',!!(j.complete||j.failed));document.body.classList.toggle('failed',!!j.failed);
+ document.querySelector('.unplug').innerHTML=j.failed?'KEEP<br>PLUGGED IN':'SAFE TO<br>DISCONNECT';document.getElementById('next').innerHTML=j.next||'';if(j.failed){document.getElementById('next').textContent=j.fail_line||'Some files did not copy. Leave the phone plugged in and run the pull again.';}
  if(j.complete){const ic={"Texts":"💬","Picture messages":"🖼️","Calls":"📞","Contacts":"👥","Calendar":"📅","Message attachments":"📎","Phone storage":"📁","Voicemails":"🎙️","Storage":"💾"};
   const lab={"Message attachments":"attachments","Picture messages":"picture msgs","Phone storage":"files","Storage":"storage"};
   const h=j.history,sm=j.summary;
@@ -431,7 +442,7 @@ async function tick(){try{const r=await fetch('status.json',{cache:'no-store'});
  for(const id of ['kpis','term'])document.getElementById(id).classList.toggle('on',on);
  if(on){document.getElementById('kspd').innerHTML=X.stalled?'0.0<small> MB/s</small>':(X.speed!=null?(X.speed/1e6).toFixed(1)+'<small> MB/s</small>':'–');
   document.getElementById('keta').textContent=X.stalled?'—':(X.left||'–');document.getElementById('kclock').textContent=X.eta_clock?'at '+X.eta_clock:'–';
-  document.getElementById('stall').innerHTML='⚠ STALLED<small>no new bytes for '+mmss(X.idle_s)+' · '+(X.waiting_phone?'waiting for the phone to come back — check the cable':'the pull restarts this file by itself after 3 min')+'</small>';
+  document.getElementById('stall').innerHTML=X.paused?'⏸ PAUSED - check space<small>'+esc(X.paused.replace(/^PAUSED - check space:? ?/,''))+' · making room, the pull continues by itself</small>':'⚠ STALLED<small>no new bytes for '+mmss(X.idle_s)+' · '+(X.waiting_phone?'waiting for the phone to come back — check the cable':'the pull restarts this file by itself after 3 min')+'</small>';
   const cnt=[X.retries&&`<span class="warn">↻ ${X.retries} retr${X.retries>1?'ies':'y'}</span>`,X.stalls&&`<span class="bad">⚠ ${X.stalls} stall${X.stalls>1?'s':''} restarted</span>`,X.failed&&`<span class="bad">✗ ${X.failed} FAILED</span>`].filter(Boolean).join(' · ');
   document.getElementById('tlog').innerHTML=(cnt?cnt+'<br>':'')+X.events.map(e=>`<div class="tl ${/FAILED|STALLED|NOT COMPLETE/.test(e)?'bad':'warn'}">${esc(e)}</div>`).join('');
   frame();}

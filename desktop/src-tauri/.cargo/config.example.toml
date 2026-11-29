@@ -1,0 +1,6 @@
+# Copy to config.toml (git-ignored) and fill in your own LAN values; they are baked in at build time.
+[env]
+PHONENET_DNS1 = ""            # e.g. your Pi-hole address
+PHONENET_DNS2 = ""            # second DNS (optional)
+PHONENET_MAC_SCREEN = ""      # serials/IPs of a TV used as a computer screen: listed read-only, never touched
+PHONENET_DASHCAMS = ""        # serials/IPs of dash cams

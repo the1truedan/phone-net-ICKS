@@ -20,13 +20,13 @@ struct Cfg {
 }
 
 #[derive(Deserialize, Clone)]
-struct CfgPull {
-  id: String,
-  name: String,
-  serial: String,
+pub(crate) struct CfgPull {
+  pub(crate) id: String,
+  pub(crate) name: String,
+  pub(crate) serial: String,
   script: String,
   /// Folder prefix the script writes to; today's date and a letter are appended (…_delta_2026-11-01a).
-  dest_prefix: String,
+  pub(crate) dest_prefix: String,
 }
 
 #[derive(Serialize)]
@@ -81,7 +81,7 @@ fn load_cfg() -> Result<Cfg, String> {
   serde_json::from_str(&txt).map_err(|e| format!("pulls.json: {e}"))
 }
 
-fn load() -> Result<Vec<CfgPull>, String> {
+pub(crate) fn load() -> Result<Vec<CfgPull>, String> {
   Ok(load_cfg()?.pulls)
 }
 
@@ -126,7 +126,7 @@ fn show_screen(c: &CfgPull) {
 }
 
 /// Folders that start with the prefix, sorted by name (dates and letters sort in time order).
-fn folders(prefix: &str) -> Vec<PathBuf> {
+pub(crate) fn folders(prefix: &str) -> Vec<PathBuf> {
   let pre = expand(prefix);
   let (dir, stem) = match (pre.parent(), pre.file_name()) {
     (Some(d), Some(s)) => (d.to_path_buf(), s.to_string_lossy().to_string()),
@@ -145,14 +145,14 @@ fn folders(prefix: &str) -> Vec<PathBuf> {
 }
 
 /// Time of the last pull = the start of the last custody line ("YYYY-MM-DD HH:MM").
-fn since_of(folder: &Path) -> Option<String> {
+pub(crate) fn since_of(folder: &Path) -> Option<String> {
   let txt = fs::read_to_string(folder.join("custody_log.txt")).ok()?;
   let line = txt.lines().filter(|l| l.len() >= 16).last()?;
   let s = &line[..16];
   (s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ').then(|| s.to_string())
 }
 
-fn adb() -> String {
+pub(crate) fn adb() -> String {
   for p in ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", "/usr/bin/adb"] {
     if Path::new(p).exists() {
       return p.to_string();
@@ -186,12 +186,12 @@ fn today() -> String {
 }
 
 /// A folder is running when it has a PULL_LOG.txt and no finish line yet.
-fn running(folder: &Path) -> bool {
+pub(crate) fn running(folder: &Path) -> bool {
   fs::read_to_string(folder.join("PULL_LOG.txt")).map(|t| !t.contains("phase1 done")).unwrap_or(false)
 }
 
 /// Hours since the folder's custody log was last written (= when that pull finished).
-fn age_hours(folder: &Path) -> Option<f64> {
+pub(crate) fn age_hours(folder: &Path) -> Option<f64> {
   let t = fs::metadata(folder.join("custody_log.txt")).ok()?.modified().ok()?;
   Some(std::time::SystemTime::now().duration_since(t).ok()?.as_secs_f64() / 3600.0)
 }
@@ -303,15 +303,18 @@ pub fn progress(folder: &str) -> Result<Progress, String> {
     }
   }
   let finished = log.contains("phase1 done");
+  // 2026-11-26: "phase1 done · NOT COMPLETE, KEEP PLUGGED IN" ends a failed pull. It has ended, but the files are not
+  // all copied, so the count stays at what was copied and the summary shows the failure line instead of SAFE TO UNPLUG.
+  let failed = log.lines().filter(|l| l.contains("phase1 done")).last().map_or(false, |l| l.contains("NOT COMPLETE"));
   if let Some((k, t)) = log.lines().filter_map(|l| l.split_once("new files ").and_then(|(_, r)| r.split_once('/'))).last() {
     let t: u64 = t.trim().parse().unwrap_or(0);
-    let k: u64 = if finished { t } else { k.trim().parse().unwrap_or(0) };
+    let k: u64 = if finished && !failed { t } else { k.trim().parse().unwrap_or(0) };
     steps.push(Step { label: "🗂️ Files changed on the phone".into(), done: k, total: t });
   } else if !finished {
     // Texts and calls finish in one quick step; show the file copy as still waiting so the pull does not look done.
     steps.push(Step { label: "🗂️ Files changed on the phone (listing…)".into(), done: 0, total: 0 });
   }
-  let summary = log.lines().filter(|l| l.contains("SAFE TO UNPLUG")).last().map(|l| l.split_once("SAFE TO UNPLUG: ").map(|(_, r)| r).unwrap_or(l).to_string()).unwrap_or_default();
+  let summary = if failed { log.lines().filter(|l| l.contains("NOT COMPLETE")).last().map(|l| l.split_once("phase1 done · ").map(|(_, r)| r).unwrap_or(l).to_string()).unwrap_or_default() } else { log.lines().filter(|l| l.contains("SAFE TO UNPLUG")).last().map(|l| l.split_once("SAFE TO UNPLUG: ").map(|(_, r)| r).unwrap_or(l).to_string()).unwrap_or_default() };
   Ok(Progress { folder: folder.to_string(), steps, finished, summary })
 }
 

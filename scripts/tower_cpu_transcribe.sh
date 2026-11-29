@@ -3,7 +3,8 @@
 # Usage: tower_cpu_transcribe.sh <audio> <out_prefix_local> [initial prompt]
 # Audio is cleaned to 16 kHz mono on this Mac (Tower has no ffmpeg), shipped, transcribed, pulled back, and the remote copies deleted.
 set -e
-HOST=${TOWER_HOST:-tower}; L=${TOWER_LANE_DIR:-/mnt/ai-data/work/tower_cpu_lane}; CUSTODY=${CUSTODY_LOG:-}; SRC="$1"; OUT="$2"; PROMPT="${3:-}"
+[ -f "$(dirname "$0")/../config/local_paths.env" ] && . "$(dirname "$0")/../config/local_paths.env"   # private, git-ignored
+HOST=${TOWER_HOST:-tower}; L=${TOWER_LANE_DIR:-/srv/pool/work/tower_cpu_lane}; CUSTODY=${CUSTODY_LOG:-}; SRC="$1"; OUT="$2"; PROMPT="${3:-}"
 id=$(shasum -a 256 "$SRC" | cut -c1-12); tmp=$(mktemp -d)
 ffmpeg -nostdin -v error -y -i "$SRC" -af "highpass=f=70,lowpass=f=8000,afftdn=nf=-25,loudnorm=I=-18:TP=-2:LRA=11" -ar 16000 -ac 1 "$tmp/$id.wav"
 scp -q "$tmp/$id.wav" $HOST:$L/in/

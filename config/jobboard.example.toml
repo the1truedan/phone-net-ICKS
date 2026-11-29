@@ -1,6 +1,9 @@
 # Copy to config/jobboard.toml (git-ignored) and fill in your own paths. Nothing here is case data.
 dry_run = false                      # true = buttons only report the command they would run
 remote_host = "gpu-host"             # ssh alias of the GPU box
+# gpu_hosts = [["gpu-host", "GPU host"], ["storage-host", "Storage"], ["worker", "NUC"]]   # GPU now cards: ssh target, label (Mac card is local)
+# extra_hosts = [["worker", "worker", "Worker box"]]   # small worker hosts beside the grid: key, ssh target, label
+# macmon_port = 9090   # Apple GPU power/temp from `macmon serve --host 127.0.0.1`
 pause_flag = "/work/PAUSE"           # runners don't start a new item while this file exists
 remote_worker_match = "fine_comb_visit.py"
 remote_cache_s = 15

@@ -87,3 +87,26 @@ SSNs and long digit runs, in the status data and in every report page. Only the 
 ## Ollama now (2026-10-23)
 
 The top panel asks every Ollama host what is loaded (`/api/ps`), how busy its GPU is, and which processes have a request open (ports 11434 and 11435). The busiest host is shown first. Clients are named from `[ollama_now].labels`, then `[recon_jobs].jobs`, then the script name. Extra hosts go in `[ollama_now].extra`. A job started on this computer that sends its LLM calls to the GPU host shows `this computer → GPU host  LLM`. A job started through `ssh <remote_host>` shows the GPU host badge. Endpoint: `/api/ollama` (read-only, cached 10 s).
+
+## One look (2026-11-15)
+- **Lights** at the top: one for each machine, lane and pipeline. Blink = works now. Steady green = up or done. Amber = waits. Red = stopped or no answer.
+- **One look** block: Up, Down, Next, Just finished, How fast, How much. The older sections are below, in "More".
+- **Rocket League: pause jobs / Resume jobs** call the `[game_mode]` script (`play` / `done`), the same as the button in "Compute users".
+- **Shuffle staging** runs the `[[shuffle_steps]]` in the config: `name`, `host`, `check` (shell; exit 0 = the lane is idle and has work), `cmd` (start command), optional `skip` text. It starts lanes only. It does not stop, move or delete anything. In dry-run it reports the command.
+- `[onelook] done_logs = [[label, host, file, regex], ...]` adds logs for "Just finished".
+- Damaged recordings: list them as `fail <hash12>: reason` in a file named in the pipeline's `failed` list. They show as "N damaged", not as work left.
+- Test looks: `btop` (text panels), `amber`, `paper`. Open with `#theme=btop` or the Look buttons.
+
+## Nine cells (2026-11-17)
+The top of the page is one box: three columns (M4RV, MRGPU, Tower) by three rows. It replaces the lights strip, the
+"One look" text cells and "1. At a glance".
+- Row 1: network modem, gauges (GPU, CPU, memory), jobs that run now, each with a bar and an ETA.
+- Row 2: work that waits, stalled or paused, with count left and ETA; then what finished in the last 24 hours.
+- Row 3: free space per disk and flags (disk 85 % / 93 %, Mac memory under 25 % / 15 % free, GPU memory over 90 %,
+  Tower under 8 GB available, stalled jobs, a job that ended with an error, four or more jobs waiting, holds).
+The grid is built in the page (`drawGrid`) from `/api/status`, `/api/compute` and `/api/ollama`; no extra calls.
+`/api/status` is cached 8 s and a button press clears it. Bars: a real count where the job logs one ("N/M",
+"N of M", an rsync line); striped when the job gives no count. An ETA over 14 days is not shown.
+A job whose process is stopped (network hold) reads "paused". Bottom strip: F.A.V. S.A.V. counts and compute picks
+ending within a day (`[fave] url`, read-only, cached 5 min; leave `[fave]` out to hide it).
+Backup before this change: `jobboard.py.bak_20261117_grid9`.

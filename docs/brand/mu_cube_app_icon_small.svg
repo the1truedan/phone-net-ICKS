@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+ <title>μ M.A.N.A.G.E.R. cube app icon, with phone, small-size variant (16/32 px)</title>
+ <defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#121722"/><stop offset="1" stop-color="#0a0d14"/></linearGradient>
+  <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe29a"/><stop offset="1" stop-color="#f0b429"/></linearGradient>
+ </defs>
+ <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+ <g transform="translate(420 470) scale(8.4) translate(0 -6)">
+  <polygon points="-40,-16 0,-34 40,-16 0,2" fill="#1b2232" stroke="#6ee7ff" stroke-width="3.2" stroke-linejoin="round"/>
+  <polygon points="-40,-16 0,2 0,46 -40,28" fill="#0b0e14" stroke="#3a4560" stroke-width="2" stroke-linejoin="round"/>
+  <polygon points="40,-16 0,2 0,46 40,28" fill="#161b26" stroke="#3a4560" stroke-width="2" stroke-linejoin="round"/>
+  <text x="-20" y="30" text-anchor="middle" font-size="44" font-weight="bold" font-style="italic" font-family="Georgia,'Times New Roman',serif" fill="url(#gold)">μ</text>
+ </g>
+
+ <g>
+  <rect x="592" y="452" width="272" height="460" rx="56" fill="none" stroke="#0a0d14" stroke-width="34"/>
+  <rect x="600" y="460" width="256" height="444" rx="48" fill="#0b0e14" stroke="#6ee7ff" stroke-width="22"/>
+  <path d="M728 790 V600 M660 668 L728 598 L796 668" fill="none" stroke="url(#gold)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+ </g>
+</svg>

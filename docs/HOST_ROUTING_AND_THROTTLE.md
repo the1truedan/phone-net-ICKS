@@ -8,7 +8,7 @@ From past runs (Sept 24 – Oct 15, 2026) and the job board. No PII.
 |---|---|---|---|
 | **MRGPU** (Linux, RTX 4060 Ti 16 GB) | CUDA: WhisperX large-v3, diarization, voiceprints | 16 GB VRAM is shared by everything on it | **Deep passes** (one at a time), the resident fine-comb worker, local LLM scoring *only when no deep pass runs* |
 | **M4RV** (this Mac, M-series, 10 cores) | Fast single cores; Apple GPU (Metal); phone USB; the 2 TB custody disk | It is also the desk you work at; no CUDA | **Phone pulls** (adb), custody log, job board, **quick triage** (whisper.cpp on the Apple GPU), cutting pieces, one-off best-quality CPU transcripts, LLM scoring when MRGPU's GPU is busy |
-| **Tower** (Unraid, Xeon E5-2699 v3, 18 cores / 36 threads, no GPU) | Many slow cores; local disk with no network hop for `/mnt/ai-data` | Shares 32 GB RAM with fast-models, bees and the docker stack; no GPU | File walks, hashing, dedup, named-subpath rsync, AgentsView, Headroom/LiteLLM. **CPU lane (live 2026-10-15):** faster-whisper large-v3 int8 in `/mnt/ai-data/work/tower_cpu_lane` (venv + model), always throttled |
+| **Tower** (Unraid, Xeon E5-2699 v3, 18 cores / 36 threads, no GPU) | Many slow cores; local disk with no network hop for `the pool path` | Shares 32 GB RAM with fast-models, bees and the docker stack; no GPU | File walks, hashing, dedup, named-subpath rsync, AgentsView, Headroom/LiteLLM. **CPU lane (live 2026-10-15):** faster-whisper large-v3 int8 in `the pool path/work/tower_cpu_lane` (venv + model), always throttled |
 
 ## Rules that came from real failures
 

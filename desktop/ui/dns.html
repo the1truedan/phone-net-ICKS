@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LAN DNS · phone-net-ICKS</title>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="app.css" />
+<style>
+  main { max-width: 1040px; }
+  .wrap { display: grid; grid-template-columns: 1fr 300px; gap: 1.4rem; margin-top: 1.4rem; align-items: start; }
+  .devs { display: grid; gap: 1rem; }
+  .dev { display: grid; grid-template-columns: 2.6rem 1fr; gap: .9rem; }
+  .dev .ico { font-size: 1.9rem; line-height: 1; padding-top: .2rem; }
+  .dev h2 { margin: 0; font-size: 1.2rem; }
+  .meta { color: var(--dim); font-size: .9rem; margin: .1rem 0 .5rem; }
+  .facts { display: flex; flex-wrap: wrap; gap: .4rem .5rem; margin: .3rem 0 .6rem; }
+  .fact { font-size: .85rem; padding: .15rem .6rem; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+  .fact.y { color: var(--ok); border-color: var(--ok); } .fact.n { color: var(--dim); } .fact.w { color: var(--warn); border-color: var(--warn); }
+  .acts { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .acts button { font: inherit; font-size: .92rem; padding: .45rem .95rem; border-radius: 999px; border: 1px solid var(--line);
+                 background: transparent; color: var(--fg); cursor: pointer; }
+  .acts button.main { background: var(--soft); color: var(--bg); border-color: var(--soft); font-weight: 600; }
+  .acts button:disabled { opacity: .5; cursor: default; }
+  .msg { margin: .6rem 0 0; font-size: .95rem; } .msg li { margin: .15rem 0; } .msg.bad { color: var(--warn); }
+  .side { position: sticky; top: 1rem; }
+  .side ol { padding-left: 1.3rem; margin: .4rem 0; } .side li { margin: .35rem 0; }
+  .side code { font-family: var(--mono); font-size: .95rem; color: var(--soft); }
+  .note { color: var(--dim); font-size: .88rem; }
+  .apk { margin-top: 1rem; font-size: .9rem; color: var(--dim); }
+  .kind { font-size: .72rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; padding: .1rem .5rem; border-radius: 999px;
+          border: 1px solid var(--line); margin-left: .4rem; vertical-align: middle; color: var(--dim); }
+  .kind.tv { color: var(--soft); border-color: var(--soft); }
+  .sec-h { font-size: 1rem; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 1rem 0 0; }
+  .sec-h:first-child { margin-top: 0; } .sec-n { color: var(--dimmer); font-weight: 400; }
+  @media (max-width: 760px) { .wrap { grid-template-columns: 1fr; } .side { position: static; } }
+</style>
+</head>
+<body>
+<main>
+  <p class="eyebrow"><a href="index.html">← your phones</a> · <a href="devices.html">devices</a> · LAN DNS <span class="app-version"></span></p>
+  <h1>Set up LAN DNS</h1>
+  <p class="sub">Phones and TV boxes send their lookups to the home Pi-holes. The app installs DNS Changer and opens it with a live
+    screen. You type the addresses and press START yourself. Nothing on the device is deleted.</p>
+
+  <div class="wrap">
+    <section id="devs" class="devs"><article>Looking for phones and TV boxes…</article></section>
+    <aside class="side">
+      <article>
+        <h2>On the device</h2>
+        <ol>
+          <li>DNS 1: the Tower Pi-hole</li>
+          <li>DNS 2: the NUC Pi-hole</li>
+          <li>Press <b>START</b>.</li>
+          <li>Android asks to allow a VPN connection: press <b>OK</b>.</li>
+          <li><b>Start DNS</b> does steps 1 to 4 for you and opens the live screen if a step fails.</li>
+          <li>In DNS Changer's settings, turn on <b>start at boot</b>.</li>
+        </ol>
+        <p class="note">Android TV and Fire TV: click in the live screen window and use the arrow keys and Enter like the remote.
+          Esc is Back.</p>
+        <p class="note">"Running" means the device shows DNS Changer's VPN. "Pi-hole saw it" means Tower answered that address in the last
+          10 minutes.</p>
+      </article>
+      <p id="apk" class="apk"></p>
+      <p id="pi" class="apk"></p>
+    </aside>
+  </div>
+  <footer>© 2026 M.A.N.A.G.E.R. LLC · <i>prepare for the care when we cannot be there</i></footer>
+</main>
+<script src="links.js"></script>
+<script src="devact.js"></script>
+<script>
+(() => {
+const T = window.__TAURI__, $ = id => document.getElementById(id);
+const call = (c, a) => T.core.invoke(c, a);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+if (!T || !T.core) { $("devs").innerHTML = "<article>Open this inside the app.</article>"; return; }
+
+let devs = [], seen = null, seenErr = "", msgs = {}, busy = {};
+const fact = (cls, t) => `<span class="fact ${cls}">${esc(t)}</span>`;
+
+function render() {
+  if (!devs.length) { $("devs").innerHTML = "<article>No phones or TV boxes on adb. Plug one in, or connect it over Wi-Fi.</article>"; return; }
+  const sy = window.scrollY;
+  $("devs").innerHTML = DevAct.sections(devs, d => {
+    const tv = d.kind === "tv";
+    const f = [];
+    if (!d.answered) f.push(fact("w", "Did not answer"));
+    else {
+      f.push(d.installed ? fact("y", "DNS Changer installed") : fact("n", "DNS Changer not installed"));
+      f.push(d.running ? fact("y", "Running") : fact("n", "Not running"));
+      if (d.free_mb != null) f.push(fact(d.free_mb < 50 || ["LOW", "FULL"].includes(d.storage_level) ? "w" : "n",
+        `${d.free_mb.toLocaleString()} MB free` + (["LOW", "FULL"].includes(d.storage_level) ? " (storage low)" : "")));
+      if (seen && d.ip) f.push(seen[d.ip] ? fact("y", `Pi-hole saw it (${seen[d.ip]} lookups, 10 min)`) : fact("n", "Pi-hole has not seen it (10 min)"));
+    }
+    const m = msgs[d.id];
+    return `<article class="dev"><div class="ico" aria-hidden="true">${tv ? "📺" : "📱"}</div><div>
+      <h2>${esc(d.name)}<span class="kind ${tv ? "tv" : ""}">${tv ? "TV / streaming" : "Phone"}</span></h2>
+      <p class="meta">${esc([d.link === "USB" ? "Cable" : d.link, d.ip, "…" + d.serial_tail, d.dashcam ? "dash cam" : ""].filter(Boolean).join(" · "))}</p>
+      <div class="facts">${f.join("")}</div>
+      ${d.read_only ? `<p class="note">Mac screen: this TV is the Mac's main display. Every button here asks first.</p>` : ""}
+      ${`<div class="acts"><button class="main" data-a="setup" data-id="${esc(d.id)}" ${busy[d.id] ? "disabled" : ""}>${busy[d.id] ? "Working…" : "Set up LAN DNS"}</button>
+        <button data-a="start" data-id="${esc(d.id)}" ${!d.installed || busy[d.id] ? "disabled" : ""}>Start DNS</button>
+        <button data-a="live" data-id="${esc(d.id)}">Open live view</button>
+        <button data-a="restart" data-id="${esc(d.id)}" ${busy[d.id] ? "disabled" : ""}>Restart</button></div>`}
+      ${m ? `<ul class="msg ${m.ok ? "" : "bad"}">${m.steps.map(s => `<li>${esc(s)}</li>`).join("")}</ul>` : ""}
+    </div></article>`;
+  });
+  // Results for a device that has left adb (for example after Restart) stay visible here.
+  const gone = Object.entries(msgs).filter(([id, m]) => m && !devs.some(d => d.id === id));
+  if (gone.length) $("devs").insertAdjacentHTML("afterbegin", gone.map(([id, m]) =>
+    `<article class="msg bad"><b>${esc(id)}</b> is no longer on adb. ${m.steps.map(s => esc(s)).join(" ")}</article>`).join(""));
+  window.scrollTo(0, sy);
+}
+
+async function apkLine() {
+  try {
+    const a = await call("dns_apk");
+    if (a.present) { $("apk").textContent = a.note + (a.sha256 ? ` (SHA-256 ${a.sha256.slice(0, 16)}…)` : ""); return; }
+    const from = devs.filter(d => d.installed);
+    $("apk").innerHTML = esc(a.note) + (from.length ? "<br>" + from.map(d =>
+      `<button class="btn ghost" data-a="pull" data-id="${esc(d.id)}">Copy it from ${esc(d.name)}</button>`).join(" ") : " Connect a device that has DNS Changer to copy it.");
+  } catch (e) { $("apk").textContent = String(e); }
+}
+
+async function refresh() {
+  if (document.hidden) return;
+  try { devs = await call("dns_status"); } catch (e) { $("devs").innerHTML = `<article>Could not read devices: ${esc(e)}</article>`; return; }
+  render(); apkLine();
+}
+async function pihole() {
+  try { seen = await call("dns_pihole_seen"); seenErr = ""; } catch (e) { seen = null; seenErr = String(e); }
+  $("pi").textContent = seenErr ? "Pi-hole check skipped: " + seenErr : "Pi-hole check: read from Tower just now.";
+  render();
+}
+
+document.addEventListener("click", async ev => {
+  const b = ev.target.closest("button[data-a]"); if (!b) return;
+  const id = b.dataset.id, d = devs.find(x => x.id === id), a = b.dataset.a;
+  const mo = a === "pull" ? {} : await DevAct.macOk(d); if (!mo) return;
+  if (a === "live") {
+    b.disabled = true; setTimeout(() => b.disabled = false, 3000);
+    call("device_live_view", { id, title: d ? d.name : id, ...mo }).catch(e => alert(e));
+  } else if (a === "setup") {
+    if (d && d.dashcam && !(await DevAct.ask(`${d.name} is a dash cam. Opening DNS Changer moves the camera app to the back until you switch back.`, "Go on"))) return;
+    busy[id] = true; delete msgs[id]; render();
+    try { msgs[id] = await call("dns_setup", { id, ...mo }); }
+    catch (e) {
+      msgs[id] = { ok: false, steps: [String(e) === "NO_APK" ? "The DNS Changer install file is not on this computer. Use the Copy button on the right." : String(e)] };
+    }
+    busy[id] = false; await refresh(); render();
+  } else if (a === "start") {
+    busy[id] = true; msgs[id] = { ok: true, steps: ["Starting DNS Changer: filling in the two Pi-holes…"] }; render();
+    try { const r = await call("act_start_dns", { id, ...mo }); msgs[id] = { ok: r.ok, steps: r.steps }; }
+    catch (e) { msgs[id] = { ok: false, steps: [String(e)] }; }
+    busy[id] = false; await refresh(); render();
+  } else if (a === "restart") {
+    busy[id] = true;
+    await DevAct.restart(id, m => { msgs[id] = m ? { ok: !m.bad, steps: [m.text] } : undefined; render(); }, mo);
+    busy[id] = false; await refresh(); render();
+  } else if (a === "pull") {
+    b.disabled = true;
+    try { $("apk").textContent = await call("dns_pull_apk", { id }); } catch (e) { $("apk").textContent = String(e); return; }
+    apkLine();
+  }
+});
+
+refresh().then(pihole);
+setInterval(refresh, 10000);
+setInterval(pihole, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+})();
+</script>
+</body>
+</html>

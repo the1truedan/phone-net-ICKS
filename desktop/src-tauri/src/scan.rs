@@ -34,14 +34,15 @@ fn adb(serial: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).to_string())
 }
 
+/// One row per phone: a phone on both USB and Wi-Fi is the same phone (same ro.serialno), so it is listed once,
+/// talked to over USB when it has it. TV boxes are left out (phones::devices filters them).
 pub fn devices() -> Vec<Device> {
-    let Some(bin) = crate::check::adb_path() else { return vec![] };
-    let out = Command::new(bin).args(["devices", "-l"]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    out.lines().skip(1).filter(|l| l.contains(" device ")).filter_map(|l| {
-        let serial = l.split_whitespace().next()?.to_string();
-        let model = l.split_whitespace().find_map(|w| w.strip_prefix("model:")).unwrap_or("phone").replace('_', " ");
-        let tail = serial.chars().rev().take(4).collect::<String>().chars().rev().collect();
-        Some(Device { serial_tail: tail, serial, model })
+    let mut devs = crate::phones::devices();
+    devs.sort_by(|a, b| a.wifi.cmp(&b.wifi));
+    let mut seen = std::collections::HashSet::new();
+    devs.into_iter().filter(|d| seen.insert(d.serial.clone())).map(|d| {
+        let tail = d.serial.chars().rev().take(4).collect::<String>().chars().rev().collect();
+        Device { serial_tail: tail, serial: d.id, model: d.model }
     }).collect()
 }
 

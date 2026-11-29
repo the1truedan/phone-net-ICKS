@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+ <title>μ M.A.N.A.G.E.R. cube app icon with phone (phone-net-I.C.K.S.)</title>
+ <defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#121722"/><stop offset="1" stop-color="#0a0d14"/></linearGradient>
+  <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe29a"/><stop offset="1" stop-color="#f0b429"/></linearGradient>
+  <filter id="cg" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="3.2"/></filter>
+ </defs>
+ <!-- macOS Big Sur grid: 824x824 rounded square at (100,100), radius ~22.5% -->
+ <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+ <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#2b3346" stroke-width="3" opacity=".7"/>
+ <g transform="translate(440 470) scale(6.5) translate(0 -6)">
+  <polygon points="-40,-16 0,-34 40,-16 0,2" fill="none" stroke="#6ee7ff" stroke-width="6" opacity=".85" filter="url(#cg)"/>
+  <polygon points="-40,-16 0,-34 40,-16 0,2" fill="#1b2232" stroke="#2b3346" stroke-width="1.6" stroke-linejoin="round"/>
+  <polygon points="-40,-16 0,2 0,46 -40,28" fill="#0b0e14" stroke="#2b3346" stroke-width="1.6" stroke-linejoin="round"/>
+  <polygon points="40,-16 0,2 0,46 40,28" fill="#10141c" stroke="#2b3346" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M-38,-15.2 L0,1.2 L38,-15.2" fill="none" stroke="#9bdfff" stroke-width=".8" opacity=".55"/>
+  <polygon points="-40,-16 0,-34 40,-16 0,2" fill="none" stroke="#6ee7ff" stroke-width="1.1" opacity=".9" stroke-linejoin="round"/>
+  <text x="-20" y="26" text-anchor="middle" font-size="34" font-style="italic" font-family="Georgia,'Times New Roman',serif" fill="url(#gold)">μ</text>
+  <text x="20" y="26" text-anchor="middle" font-size="34" font-style="italic" font-family="Georgia,'Times New Roman',serif" fill="#6ee7ff" opacity=".22">μ</text>
+ </g>
+
+ <!-- phone in front of the cube: the phone's files go into the µ cube -->
+ <g>
+  <rect x="588" y="438" width="236" height="426" rx="48" fill="none" stroke="#0a0d14" stroke-width="26"/>
+  <rect x="594" y="444" width="224" height="414" rx="42" fill="#0b0e14" stroke="#6ee7ff" stroke-width="12"/>
+  <rect x="616" y="490" width="180" height="318" rx="14" fill="#141b29"/>
+  <rect x="680" y="462" width="52" height="10" rx="5" fill="#2b3346"/>
+  <path d="M706 704 V580 M664 622 L706 578 L748 622" fill="none" stroke="url(#gold)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="640" y="742" width="132" height="16" rx="8" fill="#2b3346"/>
+  <rect x="640" y="742" width="86" height="16" rx="8" fill="#6ee7ff"/>
+ </g>
+</svg>

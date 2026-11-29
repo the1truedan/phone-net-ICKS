@@ -37,3 +37,8 @@ config/redact.txt
 
 # backups (2026-11-18)
 *.bak_*
+
+# 2026-11-29 LAN values stay private (self-dox scrub)
+desktop/src-tauri/.cargo/config.toml
+config/local_paths.json
+config/local_paths.env

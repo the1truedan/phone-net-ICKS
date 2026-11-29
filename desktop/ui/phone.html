@@ -150,7 +150,7 @@ findPhones(true);
       const p = await T.core.invoke("pull_progress", { folder }).catch(() => null); if (!p) continue;
       box.innerHTML = p.steps.map(s => { const k = s.total ? Math.round(100 * s.done / s.total) : 0;
         return `<div style="margin:.4rem 0">${e(s.label)} <span class="n">${s.done.toLocaleString()} / ${s.total.toLocaleString()}</span><div class="bar"><span style="width:${k}%"></span></div></div>`; }).join("")
-        + (p.finished ? `<p>✅ <b>Done.</b> ${e(p.summary)} · safe to unplug.</p>` : "<p class=\"sub\">Running… keep the phone plugged in and unlocked.</p>");
+        + (p.finished ? (p.summary ? `<p>✅ <b>Done.</b> ${e(p.summary)} · safe to unplug.</p>` : `<p class="warn-note">⚠️ <b>Not finished.</b> Some files did not copy. Plug it in again to finish.</p>`) : "<p class=\"sub\">Running… keep the phone plugged in and unlocked.</p>");
       if (p.finished) delete watch[id];
     }
   }

@@ -1,0 +1,15 @@
+# D.A.T.E.U.P. model facts adb cannot read. model = ro.product.model (case-insensitive). Specs from
+# grokcode docs/operations/PHONE_FLEET_SPECS_2026-11-17.md (GSMArena 11/17). custom_fw = agent's read 2026-11-27,
+# NOT checked against XDA today: verify before acting.
+# cameras/max_sd_gb/expansion: maker or GSMArena figures, not read by adb; streamer USB from maker pages, verify before buying
+model	name	last_android	battery_mah	fast_charge_w	wireless_charge	support_note	custom_fw	cameras	max_sd_gb	expansion
+SM-S948U	Galaxy S26 Ultra	17	5000	60	25 W	up to 7 major Android updates	US Snapdragon Samsung: bootloader not unlockable, no root or custom ROM path known	200 MP main OIS · 50 MP ultrawide · 10 MP 3x · 50 MP 5x · 8K video · 12 MP selfie	none	USB-C 3.2 OTG (SSD/hub), DeX
+SM-A156U	Galaxy A15 5G	16	5000	25	no	listed 14 to 16	no known unlock	50 MP main · 5 MP ultrawide · 2 MP macro · 13 MP selfie	1024	microSD (shares SIM tray), USB-C OTG
+moto g stylus (2023)	Moto G Stylus 2023	14	5000	15	no	updates ended	Motorola unlock program only if OEM-unlock toggle is allowed; MediaTek, GSI threads on XDA	50 MP main · 2 MP macro · 16 MP selfie	512	microSD, USB-C OTG
+moto g play - 2024	Moto G Play 2024	14	5000	15	no	updates ended	Motorola unlock program only if OEM-unlock toggle is allowed	50 MP main · 8 MP selfie	1024	microSD, USB-C OTG
+moto g power 2026	Moto G Power 2026	16		30	disputed	update promise not found	too new: no known custom ROM	50 MP main OIS · 8 MP ultrawide AF · selfie	1024	microSD, USB-C OTG
+moto g power - 2026	Moto G Power 2026	16		30	disputed	update promise not found	too new: no known custom ROM	50 MP main OIS · 8 MP ultrawide AF · selfie	1024	microSD, USB-C OTG
+LM-V350	LG V35 ThinQ	9	3000	18	10 W	updates ended (Android 9)	LG unlock service closed 2021; bootloader locked; only exploit routes on XDA	16 MP main f/1.6 OIS · 16 MP ultrawide · 8 MP selfie	2048	microSD, USB-C OTG
+AFTR	Fire TV Cube (2nd gen)					Fire OS 7 (Android 9)	no known unlock	none	none	micro-USB OTG via adapter (USB storage/Ethernet)
+onn. 4K Streaming Box	onn 4K box					Google TV	no known unlock	none	none	USB-C only (power + OTG via hub)
+Smart TV	TCL Smart TV					Google TV / Android TV 11	no known unlock	none	none	USB-A port(s) for storage

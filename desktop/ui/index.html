@@ -6,70 +6,213 @@
 <title>phone-net-ICKS</title>
 <script src="theme.js"></script>
 <link rel="stylesheet" href="app.css" />
+<style>
+  main.home { max-width: 980px; padding-top: 1.6rem; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  .top .brand { font-weight: 600; color: var(--dim); font-size: .95rem; letter-spacing: .01em; }
+  .top nav { display: flex; gap: 1.3rem; flex-wrap: wrap; }
+  .top nav a { text-decoration: none; color: var(--dim); font-size: .95rem; }
+  .top nav a:hover { color: var(--fg); }
+  h1.home-h { font-size: 2.4rem; letter-spacing: -.02em; margin: 2.2rem 0 1.4rem; }
+
+  .phones { display: grid; gap: 1.2rem; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); }
+  .phone { display: flex; gap: 1.4rem; align-items: center; padding: 1.3rem 1.4rem; border-radius: 22px; border: 1px solid var(--line); background: var(--panel); }
+  .screen { flex: 0 0 auto; width: 104px; height: 216px; border-radius: 22px; border: 3px solid var(--line); background: #05070b;
+            overflow: hidden; position: relative; display: flex; align-items: center; justify-content: center; }
+  .screen img { width: 100%; height: 100%; object-fit: cover; display: none; }
+  .screen.has img { display: block; }
+  .screen .ph { color: var(--dimmer); font-size: .8rem; text-align: center; padding: 0 .8rem; line-height: 1.35; }
+  .screen.has .ph { display: none; }
+  .screen .live-dot { position: absolute; top: 8px; right: 9px; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: none; }
+  .screen.auto .live-dot { display: block; }
+  .info { flex: 1 1 auto; min-width: 0; }
+  .pname { font-size: 1.35rem; font-weight: 600; margin: 0; }
+  .pmodel { color: var(--dim); font-size: .95rem; margin: .1rem 0 0; }
+  .word { font-size: 2.1rem; font-weight: 700; letter-spacing: -.02em; margin: .9rem 0 .5rem; line-height: 1.1; }
+  .s-copying .word { color: var(--soft); } .s-safe .word { color: var(--ok); }
+  .s-retry .word, .s-stopped .word { color: var(--warn); } .s-offline .word, .s-waiting .word, .s-new .word { color: var(--dim); }
+  .pbar { height: 12px; border-radius: 999px; background: var(--line); overflow: hidden; margin: .3rem 0 .6rem; }
+  .pbar span { display: block; height: 100%; width: 0; background: var(--soft); border-radius: 999px; transition: width .8s ease-out; }
+  .s-safe .pbar span { background: var(--ok); } .s-retry .pbar span, .s-stopped .pbar span { background: var(--warn); }
+  .count { font-size: 1.05rem; font-variant-numeric: tabular-nums; margin: 0; }
+  .hint { color: var(--dim); font-size: 1rem; margin: .35rem 0 0; }
+  .acts { margin-top: 1rem; display: flex; gap: .6rem; flex-wrap: wrap; }
+  .acts button { font: inherit; font-size: .95rem; padding: .5rem 1rem; border-radius: 999px; border: 1px solid var(--line);
+                 background: transparent; color: var(--fg); cursor: pointer; }
+  .acts button:hover { border-color: var(--soft); }
+  .acts button:disabled { opacity: .5; cursor: default; }
+  .empty { text-align: center; padding: 3.5rem 1rem; border-radius: 22px; border: 1px dashed var(--line); color: var(--dim); }
+  .empty b { display: block; font-size: 1.7rem; color: var(--fg); margin-bottom: .4rem; }
+
+  h2.tally-h { font-size: 1.05rem; color: var(--dim); font-weight: 600; margin: 3rem 0 .6rem; }
+  .tally { border-top: 1px solid var(--line); }
+  .trow { display: grid; grid-template-columns: 1.6fr 1.4fr .8fr .8fr .9fr; gap: 1rem; padding: .85rem .2rem; border-bottom: 1px solid var(--line);
+          align-items: baseline; font-variant-numeric: tabular-nums; }
+  .trow .n { font-weight: 600; } .trow .d { color: var(--dim); }
+  .trow .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: .55rem; background: var(--dimmer); }
+  .trow .dot.g { background: var(--ok); } .trow .dot.a { background: var(--warn); } .trow .dot.r { background: var(--bad); }
+  .trow.head { color: var(--dimmer); font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; padding: .5rem .2rem; }
+  footer.home-f { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  @media (max-width: 640px) {
+    .phones { grid-template-columns: 1fr; }
+    .phone { flex-direction: column; align-items: stretch; padding: 1.2rem; }
+    .screen { align-self: center; }
+    .word { font-size: 2.1rem; }
+    .trow { grid-template-columns: 1fr 1fr; }
+    .trow.head { display: none; }
+  }
+</style>
 </head>
 <body>
-<main>
-  <p class="eyebrow">phone-net · I.C.K.S. v0.8.0 · THE LAST JUDGEMENT</p>
-  <h1>📱 → 🗄️ Keep your own care records</h1>
-  <p class="sub">For family caregivers. Copy what is on your phone and in your care apps to your own computer, keep proof of when each
-    thing happened, and ask questions about it in plain words. Everything runs on this computer.</p>
-
-  <p id="status" class="status">⏳ Checking this computer…</p>
-
-  <section class="cards">
-    <article>
-      <h2>📱 1. Scan my phone</h2>
-      <p>Plug in a phone and see what is on it: photos, videos, recordings, documents, recent calls. Read-only; nothing is copied.</p>
-      <p><a class="btn" href="phone.html">Scan</a></p>
-    </article>
-    <article>
-      <h2>📥 2. Get my records</h2>
-      <p>Tick what you want: phone, texts, calls, care apps and websites. You stay in control: the app never signs, submits or types a password.</p>
-      <p><a class="btn" href="sources.html">Choose</a></p>
-    </article>
-    <article>
-      <h2>💬 3. Ask my records</h2>
-      <p>Chat with a model that runs on this computer. Every answer shows the file and line it came from.</p>
-      <p><a class="btn" href="chat.html">Ask</a></p>
-    </article>
-  </section>
-
-  <section class="cards">
-    <article class="example">
-      <h2>🧪 See an example <span class="chip example">EXAMPLE DATA</span></h2>
-      <p>Follow a made-up caregiver, Sam, step by step: what the computer does, and where Sam stays in charge.</p>
-      <p><a class="btn ghost" href="pages/example.html">Open the example</a></p>
-    </article>
-    <article>
-      <h2>🔒 Your files stay yours</h2>
-      <p>No account, no login, no tracking, no upload. The chat talks only to Ollama on this computer.</p>
-      <p><a class="btn ghost" href="check.html">✅ Check my computer</a></p>
-    </article>
-  </section>
-
-  <div class="theme-pick">Look:
-    <button onclick="setTheme('default')">Default</button>
-    <button onclick="setTheme('classic')">Classic desktop</button>
-    <button onclick="setTheme('terminal')">Terminal</button>
-    <button onclick="setTheme('retro')">Retro big text</button>
-    <button onclick="setTheme('contrast')">High contrast</button>
+<main class="home">
+  <div class="top">
+    <span class="brand">phone-net-ICKS</span>
+    <nav><a href="phone.html">Scan</a><a href="sources.html">Get records</a><a href="chat.html">Ask</a><a href="devices.html">Devices</a><a href="dns.html">LAN DNS</a><a href="more.html">More</a></nav>
   </div>
 
-  <footer>© 2026 M.A.N.A.G.E.R. LLC · MIT license · <i>prepare for the care when we cannot be there</i></footer>
+  <h1 class="home-h">Your phones</h1>
+  <section id="cards" class="phones"><div class="empty"><b>Looking for phones…</b></div></section>
+
+  <h2 class="tally-h">Last backups</h2>
+  <section id="tally" class="tally"></section>
+
+  <footer class="home-f"><span>© 2026 M.A.N.A.G.E.R. LLC · <i>prepare for the care when we cannot be there</i></span><span class="app-version"></span></footer>
 </main>
 <script src="links.js"></script>
 <script>
-(async () => {
-  const el = document.getElementById("status"), T = window.__TAURI__;
-  if (!T || !T.core) { el.textContent = ""; return; }
-  let py = ""; try { py = localStorage.getItem("pyannote-python") || ""; } catch (_) {}
+(() => {
+const T = window.__TAURI__, $ = id => document.getElementById(id);
+const call = (c, a) => T.core.invoke(c, a);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const WORD = {
+  copying: ["Copying", "Keep it plugged in."],
+  safe: ["Safe to unplug", "Backup finished."],
+  retry: ["Not finished", "Some files did not copy. Plug it in again to finish."],
+  stopped: ["Stopped", "It was unplugged. Plug it back in to finish."],
+  waiting: ["Waiting", "Unlock the phone. The backup starts by itself."],
+  offline: ["Not connected", ""],
+  new: ["Connected", "This phone is not in your backup list yet."],
+};
+const name = c => c.title.replace(/^R\.O\.A\.D\. S\.A\.G\.E\. /i, "").replace(/\s*\(.*\)\s*$/, "").replace(/^dash phone/i, "Dash phone");
+const unit = t => t >= 1e9 ? [1e9, "GB"] : [1e6, "MB"];
+const size = b => { const [d, u] = unit(b); return (b / d).toFixed(b >= 1e9 ? 1 : 0) + " " + u; };
+const sizeOf = (a, t) => { const [d, u] = unit(t); const f = x => (x / d).toFixed(t >= 1e9 ? 1 : 0); return `${f(a)} of ${f(t)} ${u}`; };
+function when(s) {
+  if (!s) return "Never";
+  const d = new Date(s.replace(" ", "T")); if (isNaN(d)) return s;
+  const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(new Date()) - day(d)) / 864e5);
+  return diff === 0 ? `Today ${t}` : diff === 1 ? `Yesterday ${t}` : `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}, ${t}`;
+}
+
+const cards = {};          // key -> { el, data, busy, visible }
+let last = [];
+
+function make(c) {
+  const el = document.createElement("article");
+  el.className = "phone";
+  el.innerHTML = `<div class="screen"><img alt="Phone screen"><span class="ph"></span><i class="live-dot" title="Updating every few seconds"></i></div>
+    <div class="info"><p class="pname"></p><p class="pmodel"></p><p class="word"></p>
+      <div class="pbar"><span></span></div><p class="count"></p><p class="hint"></p>
+      <div class="acts"><button data-a="shot">Show screen</button><button data-a="live">Open live view</button></div></div>`;
+  const rec = { el, data: c, busy: false, visible: true };
+  el.querySelector('[data-a="shot"]').addEventListener("click", () => shot(rec, true));
+  el.querySelector('[data-a="live"]').addEventListener("click", ev => {
+    ev.target.disabled = true; setTimeout(() => ev.target.disabled = false, 3000);
+    call("phone_live_view", { serial: rec.data.serial, title: name(rec.data) }).catch(e => alert(e));
+  });
+  io && io.observe(el);
+  return rec;
+}
+
+function fill(rec) {
+  const c = rec.data, el = rec.el, q = s => el.querySelector(s);
+  const [word, hint] = WORD[c.state] || [c.state, ""];
+  el.className = "phone s-" + c.state;
+  q(".pname").textContent = name(c);
+  q(".pmodel").textContent = [c.model, c.link === "USB" ? "Cable" : c.link].filter(Boolean).join(" · ");
+  q(".word").textContent = word;
+  let pct = null, count = "";
+  if (c.state === "copying" || c.state === "retry" || c.state === "stopped") {
+    if (c.files_total) {
+      count = `${c.files_done.toLocaleString()} of ${c.files_total.toLocaleString()} files` + (c.bytes_total ? ` · ${sizeOf(c.bytes_done, c.bytes_total)}` : "");
+      pct = c.bytes_total ? c.bytes_done / c.bytes_total : c.files_done / c.files_total;
+    } else { count = "Getting the list of new files…"; pct = 0; }
+  } else if (c.state === "safe") {
+    pct = 1;
+    count = c.last_files ? `${c.last_files.toLocaleString()} new files · ${size(c.last_bytes ?? 0)}` : "Nothing new since last time";
+  } else if (c.listed) {
+    count = `Last backup: ${when(c.last_when)}`;
+  }
+  q(".pbar").style.display = pct == null ? "none" : "";
+  q(".pbar span").style.width = (100 * Math.min(1, pct || 0)).toFixed(1) + "%";
+  q(".count").textContent = count;
+  q(".hint").textContent = c.state === "waiting" && c.link === "Wi-Fi" ? "On Wi-Fi only. Plug in the cable to back up." : hint;
+  const sc = q(".screen");
+  sc.classList.toggle("auto", autoShot(c));
+  if (!sc.classList.contains("has"))
+    q(".ph").textContent = !c.connected ? "" : c.dashcam ? "Dash cam. Screen stays hidden while it records." : "Screen shows while copying";
+  q('[data-a="shot"]').hidden = q('[data-a="live"]').hidden = !c.connected;
+}
+
+// Screenshots: by themselves only while copying, never for dash cams, only when the card is on screen and the window shows.
+const autoShot = c => c.connected && c.state === "copying" && !c.dashcam;
+async function shot(rec, asked) {
+  if (rec.busy || !rec.data.connected) return;
+  rec.busy = true;
   try {
-    const rows = (await T.core.invoke("check_computer")).concat(await T.core.invoke("check_speakers", { python: py || null }));
-    const n = s => rows.filter(r => r.status === s).length;
-    const miss = rows.filter(r => r.status === "missing").map(r => r.name);
-    el.innerHTML = `🟢 ${n("ok")} ready · 🟡 ${n("warn")} optional · 🔴 ${n("missing")} missing` +
-      (miss.length ? ` (${miss.join(", ")}) · <a href="check.html">see Check</a>` : " · all set");
-  } catch (e) { el.textContent = "Check failed: " + e; }
+    const url = await call("phone_screenshot", { serial: rec.data.serial, asked });
+    const sc = rec.el.querySelector(".screen");
+    sc.querySelector("img").src = url; sc.classList.add("has");
+  } catch (e) { if (asked && String(e) !== "window hidden") alert(e); }
+  rec.busy = false;
+}
+
+function tally(list) {
+  const rows = list.filter(c => c.listed).sort((a, b) => (b.last_when || "").localeCompare(a.last_when || ""));
+  const dot = h => h == null ? "" : h < 24 ? "g" : h < 72 ? "a" : "r";
+  $("tally").innerHTML = `<div class="trow head"><span>Phone</span><span>Last backup</span><span>Files</span><span>Size</span><span>Backups</span></div>` +
+    rows.map(c => `<div class="trow"><span class="n"><i class="dot ${dot(c.age_hours)}"></i>${esc(name(c))}</span>
+      <span>${esc(when(c.last_when))}</span><span class="d">${c.last_files == null ? "—" : c.last_files.toLocaleString() + " files"}</span>
+      <span class="d">${c.last_bytes == null ? "—" : size(c.last_bytes)}</span><span class="d">${c.backups.toLocaleString()}</span></div>`).join("");
+}
+
+async function refresh() {
+  if (document.hidden) return;
+  let list;
+  try { list = await call("phone_cards"); } catch (e) { $("cards").innerHTML = `<div class="empty"><b>Could not read phones</b>${esc(e)}</div>`; return; }
+  last = list;
+  const show = list.filter(c => c.connected || ["copying", "stopped", "retry"].includes(c.state));
+  const box = $("cards");
+  if (!show.length) {
+    for (const k in cards) { io && io.unobserve(cards[k].el); delete cards[k]; }
+    box.innerHTML = `<div class="empty"><b>Plug in a phone</b>Unlock it and tap Allow. The backup starts by itself.</div>`;
+  } else {
+    box.querySelector(".empty")?.remove();
+    const keep = new Set(show.map(c => c.key));
+    for (const k in cards) if (!keep.has(k)) { io && io.unobserve(cards[k].el); cards[k].el.remove(); delete cards[k]; }
+    show.forEach((c, i) => {
+      const rec = cards[c.key] || (cards[c.key] = make(c));
+      rec.data = c; fill(rec);
+      if (box.children[i] !== rec.el) box.insertBefore(rec.el, box.children[i] || null);
+    });
+  }
+  tally(list);
+}
+
+const io = "IntersectionObserver" in window ? new IntersectionObserver(es => es.forEach(e => {
+  const rec = Object.values(cards).find(r => r.el === e.target); if (rec) rec.visible = e.isIntersecting;
+})) : null;
+
+if (!T || !T.core) { $("cards").innerHTML = `<div class="empty"><b>Open this inside the app</b></div>`; return; }
+refresh();
+setInterval(refresh, 3000);
+setInterval(() => {
+  if (document.hidden) return;
+  Object.values(cards).forEach(r => { if (r.visible && autoShot(r.data)) shot(r, false); });
+}, 3000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 })();
 </script>
 </body>

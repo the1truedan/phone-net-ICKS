@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Devices · phone-net-ICKS</title>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="app.css" />
+<style>
+  main { max-width: 1100px; }
+  .devs { display: grid; gap: 1rem; margin-top: 1.2rem; grid-template-columns: repeat(auto-fill, minmax(480px, 1fr)); }
+  .sec-h { grid-column: 1 / -1; font-size: 1rem; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 1rem 0 0; }
+  .sec-h:first-child { margin-top: 0; } .sec-n { color: var(--dimmer); font-weight: 400; }
+  .dev { display: grid; grid-template-columns: 150px 1fr; gap: 1rem; cursor: pointer; }
+  .dev:hover { border-color: var(--soft); }
+  .dev.off { opacity: .55; cursor: default; } .dev.off:hover { border-color: var(--line); }
+  .pic { width: 150px; height: 150px; border-radius: 12px; border: 2px solid var(--line); background: #05070b; overflow: hidden;
+         display: flex; align-items: center; justify-content: center; position: relative; }
+  .pic img { width: 100%; height: 100%; object-fit: contain; }
+  .pic .ph { color: #8b97ad; font-size: .78rem; text-align: center; padding: 0 .6rem; line-height: 1.35; }
+  .pic .play { position: absolute; bottom: 6px; right: 8px; font-size: .72rem; color: #e7eef8; background: rgba(0,0,0,.55); padding: .05rem .45rem; border-radius: 999px; }
+  .shot { font-size: .75rem; color: var(--dimmer); margin: .3rem 0 0; text-align: center; }
+  .dev.off .pic img { filter: grayscale(1); }
+  .dev h2 { margin: 0; font-size: 1.15rem; }
+  .meta { color: var(--dim); font-size: .85rem; margin: .1rem 0 .4rem; }
+  .facts { display: flex; flex-wrap: wrap; gap: .3rem .4rem; margin: .2rem 0 .4rem; }
+  .fact { font-size: .78rem; padding: .1rem .5rem; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+  .fact.y { color: var(--ok); border-color: var(--ok); } .fact.n { color: var(--dim); } .fact.w { color: var(--warn); border-color: var(--warn); }
+  .kind { font-size: .68rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; padding: .05rem .45rem; border-radius: 999px;
+          border: 1px solid var(--line); margin-left: .35rem; vertical-align: middle; color: var(--dim); }
+  .kind.tv { color: var(--soft); border-color: var(--soft); }
+  details { margin: .3rem 0; font-size: .85rem; } summary { cursor: pointer; color: var(--dim); }
+  .apps { columns: 2 200px; font-family: var(--mono); font-size: .75rem; margin: .3rem 0 0; padding-left: 1rem; }
+  .apps li { break-inside: avoid; } .apps .v { color: var(--dimmer); }
+  .acts { display: flex; gap: .35rem; flex-wrap: wrap; align-items: center; margin-top: .4rem; }
+  .acts button, .ask button { font: inherit; font-size: .8rem; padding: .28rem .7rem; border-radius: 999px; border: 1px solid var(--line);
+                 background: transparent; color: var(--fg); cursor: pointer; }
+  .acts button:hover, .ask button:hover { border-color: var(--soft); }
+  .acts button:disabled { opacity: .5; cursor: default; }
+  .ask { display: flex; gap: .35rem; margin-top: .4rem; }
+  .ask input { flex: 1; min-width: 0; font: inherit; font-size: .82rem; padding: .28rem .6rem; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  .note { color: var(--dim); font-size: .85rem; }
+  .msg { font-size: .85rem; margin: .4rem 0 0; word-break: break-word; } .msg.bad { color: var(--warn); }
+  @media (max-width: 560px) { .devs { grid-template-columns: 1fr; } .dev { grid-template-columns: 1fr; } .pic { width: 100%; height: 200px; } }
+</style>
+</head>
+<body>
+<main>
+  <p class="eyebrow"><a href="index.html">← your phones</a> · <a href="dns.html">LAN DNS</a> · devices <span class="app-version"></span></p>
+  <h1>Devices</h1>
+  <p class="sub">Click a device's card to see its screen live. The picture is its last screen, taken every few minutes while it is awake.
+    Pictures stay on this computer (<code>~/phone-net-ICKS/thumbs</code>) and never go anywhere else; each device has a switch to stop them.</p>
+  <p class="note"><b>Back up config</b> copies settings, the app list, home-screen app, screensaver settings and the apps' install files to
+    <code>~/phone-net-ICKS-backups</code>. App data (logins, saved progress) cannot be copied without root. <b>Clean caches</b> frees every
+    app's cache only, never app data. <b>Assistant</b> opens Alexa or Google on the screen; talking to it still needs the remote's or the phone's microphone.</p>
+  <p class="bar"><button id="allbtn" class="yes">Refresh all + back up now</button> <span id="allmsg" class="sub"></span></p>
+  <section id="devs" class="devs"><article>Looking for phones and TV boxes…</article></section>
+  <footer>© 2026 M.A.N.A.G.E.R. LLC · <i>prepare for the care when we cannot be there</i></footer>
+</main>
+<script src="links.js"></script>
+<script src="devact.js"></script>
+<script>
+(() => {
+const T = window.__TAURI__, $ = id => document.getElementById(id);
+const call = (c, a) => T.core.invoke(c, a);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+if (!T || !T.core) { $("devs").innerHTML = "<article>Open this inside the app.</article>"; return; }
+let devs = [], known = [], busy = {}, msgs = {}, open = {}, pics = {}, asks = {};
+const fact = (cls, t) => `<span class="fact ${cls}">${esc(t)}</span>`;
+const stamp = s => s ? s.replace(/_(\d\d)(\d\d)(\d\d)$/, " $1:$2") : "never";
+function ago(sec) {
+  if (!sec) return "";
+  const m = Math.round((Date.now() / 1000 - sec) / 60);
+  return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(sec * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function picHtml(key, shot, placeholder) {
+  const src = pics[key] && pics[key].shot === shot ? pics[key].url : "";
+  return src ? `<img alt="Last screen" src="${src}">` : `<span class="ph">${esc(placeholder)}</span>`;
+}
+async function loadPic(key, shot) {
+  if (!shot || (pics[key] && pics[key].shot === shot)) return;
+  try { pics[key] = { shot, url: await call("thumb_data", { key }) }; render(); } catch (e) {}
+}
+
+function card(d) {
+  const tv = d.kind === "tv", f = [];
+  if (!d.answered) f.push(fact("w", "Did not answer"));
+  if (d.os) f.push(fact("n", d.os));
+  if (d.free_mb != null) f.push(fact(d.free_mb < 500 ? "w" : "n", `${d.free_mb.toLocaleString()} MB free`));
+  f.push(d.dns_installed ? (d.dns_running ? fact("y", "DNS Changer running") : fact("n", "DNS Changer not running")) : fact("n", "No DNS Changer"));
+  // Dan 11/26: gyro on the device + the gyro recorder / stabilizer apps (ROAD SAGE v2 IMU lane)
+  { const has = p => (d.apps || []).some(x => x.pkg.includes(p));
+    const gf = has("gyroflow"), oc = has("opencamera");
+    f.push(!d.gyro ? fact("n", "No gyro sensor") :
+      fact(gf && oc ? "y" : "w", `Gyro ✓ · Gyroflow ${gf ? "✓" : "✗"} · OpenCamera Sensors ${oc ? "✓" : "✗"}`)); }
+  const m = msgs[d.id], b = busy[d.id];
+  const ph = d.read_only ? "Mac screen. No automatic pictures. Click to see it live (asks first)."
+           : !d.thumb_on ? "Screenshots are off for this device. Click to see it live." : "No picture yet. Click to see it live.";
+  return `<article class="dev" data-card="${esc(d.id)}">
+    <div><div class="pic">${d.read_only || !d.thumb_on ? `<span class="ph">${esc(ph)}</span>` : picHtml(d.thumb_key, d.shot, ph)}<span class="play">live ▸</span></div>
+      <p class="shot">${d.shot && d.thumb_on && !d.read_only ? esc(ago(d.shot)) : ""}</p></div>
+    <div>
+      <h2>${esc(d.name)}<span class="kind ${tv ? "tv" : ""}">${tv ? "Streamer" : "Phone"}</span></h2>
+      <p class="meta">${esc([d.maker, d.model, d.link === "USB" ? "Cable" : d.link, d.ip, "…" + d.serial_tail, d.dashcam ? "dash cam" : ""].filter(Boolean).join(" · "))}</p>
+      <div class="facts">${f.join("")}</div>
+      ${d.read_only ? `<p class="note">Mac screen: this TV is the Mac's main display. Every button here asks first.</p>` : ""}
+      <details data-id="${esc(d.id)}" ${open[d.id] ? "open" : ""}><summary>${d.apps.length} apps added · home: ${esc((d.launcher || "?").split("/")[0])}</summary>
+        <ul class="apps">${d.apps.map(a => `<li>${esc(a.pkg)} <span class="v">${esc(a.version_code)}</span></li>`).join("")}</ul></details>
+      <div class="acts">
+        <button data-a="live" data-id="${esc(d.id)}">Live view</button>
+        <button data-a="clean" data-id="${esc(d.id)}" ${b ? "disabled" : ""}>Clean caches</button>
+        <button data-a="assist" data-id="${esc(d.id)}" ${b ? "disabled" : ""}>Assistant</button>
+        ${d.dns_installed && !d.dns_running ? `<button data-a="dns" data-id="${esc(d.id)}" ${b ? "disabled" : ""}>Start DNS</button>` : ""}
+        <button data-a="backup" data-id="${esc(d.id)}" ${b ? "disabled" : ""}>${b && b.startsWith("Copying") ? esc(b) : "Back up config"}</button>
+        <button data-a="restart" data-id="${esc(d.id)}" ${b ? "disabled" : ""}>Restart</button>
+        ${d.read_only ? "" : `<button data-a="pics" data-id="${esc(d.id)}">Screenshots: ${d.thumb_on ? "on" : "off"}</button>`}
+      </div>
+      <div class="ask"><input data-q="${esc(d.id)}" placeholder="Type a question for its assistant" value="${esc(asks[d.id] || "")}"><button data-a="asktext" data-id="${esc(d.id)}">Send</button></div>
+      <p class="note">Last backup: ${esc(stamp(d.last_backup))}</p>
+      ${b && !b.startsWith("Copying") ? `<p class="msg">${esc(b)}</p>` : ""}
+      ${m ? `<p class="msg ${m.bad ? "bad" : ""}">${esc(m.text)}</p>` : ""}
+    </div></article>`;
+}
+
+function offCard(k) {
+  const tv = k.kind === "tv";
+  return `<article class="dev off">
+    <div><div class="pic">${picHtml(k.key, k.shot, "No picture")}</div><p class="shot">${k.shot ? "picture " + esc(ago(k.shot)) : ""}</p></div>
+    <div><h2>${esc(k.name || k.key)}<span class="kind ${tv ? "tv" : ""}">${tv ? "Streamer" : "Phone"}</span></h2>
+      <p class="meta">${esc(k.id)} · …${esc(k.serial_tail)}</p>
+      <p class="note">Not on adb now. Last seen ${esc(ago(k.seen) || "unknown")}.</p>
+      ${msgs[k.id] ? `<p class="msg ${msgs[k.id].bad ? "bad" : ""}">${esc(msgs[k.id].text)}</p>` : ""}</div></article>`;
+}
+
+function render() {
+  document.querySelectorAll("details[data-id]").forEach(x => open[x.dataset.id] = x.open);
+  document.querySelectorAll("input[data-q]").forEach(x => asks[x.dataset.q] = x.value);
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.q : null;
+  const sy = window.scrollY;
+  const live = new Set(devs.map(d => d.thumb_key));
+  const gone = known.filter(k => !live.has(k.key) && k.name);
+  $("devs").innerHTML = (devs.length ? DevAct.sections(devs, card) : "<article>No phones or TV boxes on adb.</article>") +
+    (gone.length ? `<h2 class="sec-h">Not on adb now <span class="sec-n">${gone.length}</span></h2>` + gone.map(offCard).join("") : "");
+  if (focused) { const i = document.querySelector(`input[data-q="${CSS.escape(focused)}"]`); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }
+  window.scrollTo(0, sy);
+}
+
+async function refresh() {
+  if (document.hidden || Object.keys(busy).length) return;
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;  // don't re-render while typing
+  try { [devs, known] = await Promise.all([call("inv_list"), call("thumbs_known")]); }
+  catch (e) { $("devs").innerHTML = `<article>Could not read devices: ${esc(e)}</article>`; return; }
+  render();
+  devs.forEach(d => d.thumb_on && !d.read_only && loadPic(d.thumb_key, d.shot));
+  known.forEach(k => loadPic(k.key, k.shot));
+}
+
+async function act(a, id) {
+  const d = devs.find(x => x.id === id);
+  const mo = await DevAct.macOk(d); if (!mo) return;
+  const set = (text, bad) => { msgs[id] = text ? { text, bad } : undefined; render(); };
+  if (a === "live") { call("device_live_view", { id, title: d ? d.name : id, ...mo }).catch(e => set(String(e), true)); return; }
+  if (a === "pics") { await call("thumb_switch", { key: d.thumb_key, on: !d.thumb_on }).catch(e => set(String(e), true)); await refresh(); return; }
+  if (a === "restart") { busy[id] = "Restarting…"; await DevAct.restart(id, m => set(m && m.text, m && m.bad), mo); delete busy[id]; await refresh(); return; }
+  if (a === "asktext") {
+    const q = (document.querySelector(`input[data-q="${CSS.escape(id)}"]`) || {}).value || "";
+    try { set(await call("act_ask_text", { id, q, ...mo })); } catch (e) { set(String(e), true); }
+    return;
+  }
+  const label = { clean: "Cleaning caches…", assist: "Opening the assistant…", dns: "Starting DNS Changer…", backup: "Starting backup…" }[a];
+  busy[id] = label; delete msgs[id]; render();
+  const tick = a === "backup" ? setInterval(async () => { const p = await call("inv_backup_progress", { id }).catch(() => ""); if (p) { busy[id] = p; render(); } }, 1500) : null;
+  try {
+    if (a === "clean") {
+      const r = await call("act_clean_caches", { id, ...mo });
+      const freed = r.before_mb != null && r.after_mb != null ? r.after_mb - r.before_mb : null;
+      set(`Caches cleaned. Free space: ${r.before_mb?.toLocaleString() ?? "?"} MB before, ${r.after_mb?.toLocaleString() ?? "?"} MB after` + (freed != null ? ` (${freed >= 0 ? "+" : ""}${freed.toLocaleString()} MB).` : "."));
+    } else if (a === "assist") {
+      set(await call("act_assistant", { id, ...mo }));
+    } else if (a === "dns") {
+      const r = await call("act_start_dns", { id, ...mo }); set(r.steps.join(" "), !r.ok);
+    } else if (a === "backup") {
+      const r = await call("inv_backup", { id, ...mo });
+      set(`Saved to ${r.folder}. ${r.apks_saved} app install files copied.` + (r.apks_skipped.length ? ` Skipped (over 200 MB): ${r.apks_skipped.join(", ")}.` : "") +
+        (r.failed.length ? ` Problems: ${r.failed.join("; ")}.` : ""), r.failed.length > 0);
+    }
+  } catch (e) { set(String(e), true); }
+  if (tick) clearInterval(tick);
+  delete busy[id]; await refresh(); render();
+}
+
+document.addEventListener("click", ev => {
+  const b = ev.target.closest("button[data-a]");
+  if (b) { ev.stopPropagation(); act(b.dataset.a, b.dataset.id); return; }
+  if (ev.target.closest("details, input, a, .ask")) return;
+  const c = ev.target.closest("[data-card]");
+  if (c) act("live", c.dataset.card);
+});
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && ev.target.dataset && ev.target.dataset.q) act("asktext", ev.target.dataset.q);
+});
+
+// Dan 11/26: "can there be a refresh all device stats and backup now button?" Re-read every device now (stats, DNS
+// Changer state, apps), then back each one up in turn with the usual per-card progress. Read-only devices are skipped.
+$("allbtn").addEventListener("click", async () => {
+  const btn = $("allbtn"), msg = t => { $("allmsg").textContent = t; };
+  btn.disabled = true; msg("Reading every device…");
+  try { [devs, known] = await Promise.all([call("inv_list"), call("thumbs_known")]); render(); }
+  catch (e) { msg(`Could not read devices: ${e}`); btn.disabled = false; return; }
+  const todo = devs.filter(d => !d.read_only);
+  let n = 0;
+  for (const d of todo) {
+    n += 1; msg(`Backing up ${n} of ${todo.length}: ${d.name}…`);
+    await act("backup", d.id);
+  }
+  const bad = todo.filter(d => msgs[d.id] && msgs[d.id].bad).map(d => d.name);
+  msg(`Done ${new Date().toLocaleTimeString()}: ${todo.length} backed up` + (bad.length ? `, problems on ${bad.join(", ")} (see their cards).` : ".") +
+      (devs.length > todo.length ? ` ${devs.length - todo.length} read-only skipped.` : ""));
+  btn.disabled = false;
+});
+
+refresh();
+setInterval(refresh, 30000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+})();
+</script>
+</body>
+</html>

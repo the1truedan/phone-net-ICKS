@@ -23,7 +23,7 @@
   <div id="admin"></div>
   <p><button class="btn" id="plan" type="button">Make my pull list</button></p>
   <div id="out"></div>
-  <footer>v0.8.0 makes the list and runs the checks. Copying starts with v0.8.1. Sources come from <code>sources.json</code>.</footer>
+  <footer>This page makes the list and runs the checks. Sources come from <code>sources.json</code>. <span class="app-version"></span></footer>
 </main>
 <script>
 const MODE = { auto: "⚙️ automatic", addon: "🧩 helper app", hitl: "🙋 with you" };
@@ -38,7 +38,7 @@ function stepHtml(s) {
     <label class="step-h"><input type="checkbox" class="pick" value="${esc(s.id)}" ${picked.has(s.id) ? "checked" : ""}>
       <span class="ico">${esc(s.icon)}</span><b>${esc(s.name)}</b>
       <span class="chip ${esc(s.mode)}">${MODE[s.mode] || esc(s.mode)}</span>
-      <span class="chip ${s.status === "ready" ? "ready" : "planned"}">${s.status === "ready" ? "ready" : "coming in v0.8.1"}</span></label>
+      <span class="chip ${s.status === "ready" ? "ready" : "planned"}">${s.status === "ready" ? "ready" : "coming soon"}</span></label>
     <p>${esc(s.what)}</p>
     <p class="gets">You get: ${esc(s.gets)}</p>
     ${s.link ? `<a class="btn ghost" href="${esc(s.link)}">${esc(s.link_text || "Open")}</a>` : ""}
@@ -63,7 +63,7 @@ function plan() {
     <p class="dim">Cable steps first (no phone needed after), then helper apps, then the ones you open yourself.</p>
     <ol class="steps">${chosen.map(s => `<li class="step"><b>${esc(s.icon)} ${esc(s.name)}</b>
       <span class="chip ${esc(s.mode)}">${MODE[s.mode] || ""}</span>
-      <span class="chip ${s.status === "ready" ? "ready" : "planned"}">${s.status === "ready" ? "ready now" : "v0.8.1"}</span>
+      <span class="chip ${s.status === "ready" ? "ready" : "planned"}">${s.status === "ready" ? "ready now" : "coming soon"}</span>
       <p>${esc(s.what)}</p>${s.link ? `<a class="btn" href="${esc(s.link)}">${esc(s.link_text || "Open")}</a>` : ""}</li>`).join("")}</ol>`;
   out.scrollIntoView({ behavior: "smooth" });
 }

@@ -10,9 +10,23 @@ any local report pages come from files that config points at, so nothing case-sp
 import argparse
 import threading, csv, glob, html, json, os, re, secrets, shlex, shutil, statistics, subprocess, sys, time, tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import calendar, fnmatch, hashlib, urllib.parse, urllib.request
+import calendar, fnmatch, hashlib, signal, urllib.parse, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from eta_offload import Meter, load_seeds   # 2026-11-27: rate / ETA / offload hints per announced job (stack/jobboard/eta_offload.py)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REPO = ROOT
+
+def _lp(key, default):
+    """Machine-specific paths live in config/local_paths.json (git-ignored), never in the public source."""
+    try:
+        with open(os.path.join(_REPO, "config", "local_paths.json")) as f:
+            return json.load(f).get(key, default)
+    except Exception:
+        return default
+
+
+DATA2 = _lp("data_root", os.path.expanduser("~/phone-net-data"))
 TOKEN = secrets.token_urlsafe(18)
 SAFE_LOG = re.compile(r"^(\d\d:\d\d:\d\d \w+: (ok|FAIL|SKIP_LONG \d+min)|\w{3} \w{3} +\d+ [\d:]+ \w+ \d{4} (STAGE \w+|\w+_DONE|EXTRACT_FAIL \w+))")
 START_LINE = re.compile(r"^(\d\d:\d\d:\d\d) (\w+): ")
@@ -119,6 +133,7 @@ class Board:
         self.registry = {}
         self.redact = Redactor(self.c.get("redact_file")) if self.c.get("redact") else None
         self.priority = None
+        self.meter = Meter()
         if os.path.exists(os.path.join(self.c["log_dir"], ".jobboard_priority.json")):
             self.release_priority("left over from a previous board run")
         if self.c.get("registry_file") and os.path.exists(self.c["registry_file"]):
@@ -461,7 +476,7 @@ class Board:
         la = os.getloadavg(); n = os.cpu_count()
         cpu = sum(float(x) for x in sh(["ps", "-A", "-o", "%cpu="]).split() if x.replace(".", "", 1).isdigit()) / n
         best = (0, 0)
-        for ln in sh(["netstat", "-ib"]).splitlines()[1:]:
+        for ln in sh(["/usr/sbin/netstat", "-ib"]).splitlines()[1:]:
             f = ln.split()
             if len(f) >= 10 and f[0].startswith("en") and "<Link#" in f[2]:
                 try:
@@ -473,14 +488,18 @@ class Board:
         io = sh(["/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
         gm = re.search(r'"Device Utilization %"=(\d+)', io); um = re.search(r'"In use system memory"=(\d+)', io)
         tri = [p for p in glob.glob(os.path.join(self.c["results_dir"], "TRIAGE_*.json")) if time.time() - os.path.getmtime(p) < 600]
-        return {"load1": round(la[0], 2), "cpus": n, "cpu_pct": round(min(100, cpu), 1), "rx_mbs": rxr and round(rxr / 1e6, 1),
+        mf = sh(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level", "hw.memsize"]).split()   # 2026-11-17: memory for the nine-cell grid
+        return {"mem_free_pct": int(mf[0]) if mf and mf[0].isdigit() else None,
+                "mem_total_gb": round(int(mf[1]) / 2**30) if len(mf) > 1 and mf[1].isdigit() else None,
+                "load1": round(la[0], 2), "cpus": n, "cpu_pct": round(min(100, cpu), 1), "rx_mbs": rxr and round(rxr / 1e6, 1),
                 "tx_mbs": txr and round(txr / 1e6, 1), "triage_10min": len(tri),
                 "gpu_pct": int(gm.group(1)) if gm else None, "gpu_mem_gb": round(int(um.group(1)) / 2**30, 1) if um else None,
                 "gpu_users": self.gpu_users()}
 
     # Process names that use the Apple GPU (Metal); the label says what the work is. macOS has no per-process GPU % without sudo,
     # so each row shows the process CPU % as a busy hint, plus models loaded in Ollama with their GPU memory.
-    GPU_PROCS = [(r"ollama", "Ollama (local models: embeddings, summaries, captions)"), (r"whisper-(cli|server|stream)", "whisper.cpp quick triage"),
+    GPU_PROCS = [(r"road_sage_plate_pass\.py|plate_consensus_reread\.py|plate_pass_dense\.py", "Plate reader (R.O.A.D. S.A.G.E., CoreML on the Mac GPU)"),
+                 (r"ollama", "Ollama (local models: embeddings, summaries, captions)"), (r"whisper-(cli|server|stream)", "whisper.cpp quick triage"),
                  (r"ffmpeg", "ffmpeg (cutting / frames)"), (r"python.*(mlx|torch|comfy|doc_embed|embed_append|quick_triage)", "Python ML job"),
                  (r"Brave Browser Helper \(GPU\)|Google Chrome Helper \(GPU\)", "Browser GPU process (video, pages)"),
                  (r"LM Studio|llama-server|lms ", "LM Studio / llama.cpp"), (r"OBS\.app|/obs ", "OBS (screen recording / encoding)"),
@@ -505,7 +524,13 @@ class Board:
             models = [{"name": m.get("name"), "vram_gb": round(m.get("size_vram", 0) / 2**30, 1)} for m in ps]
         except Exception:
             models = []
-        return {"procs": out, "models": models}
+        # 2026-11-16 (Dan: "m4rv has 100% gpu but no active job listed"): name the announced Mac jobs beside the GPU users,
+        # so a busy GPU always has a job next to it (jobrun.sh notices with host mac whose pid is alive).
+        try:
+            jobs = [n.get("label", "") for n in self.notices() if n.get("host", "mac") == "mac" and n.get("label")]
+        except Exception:
+            jobs = []
+        return {"procs": out, "models": models, "jobs": jobs}
 
     # 2026-10-23 (Dan): "I thought the GPU host was free when it was running the big-book queues." The board only asked the Mac's
     # own Ollama what was loaded, and LLM jobs started from the Mac showed the Mac badge although Ollama ran on the GPU host.
@@ -590,7 +615,184 @@ class Board:
         self._gpunow = (time.time(), v)
         return v
 
+    # 2026-11-29 (Dan: "handle all gpu brands", look = navy + vendor stripes): one card per GPU on every host, any vendor.
+    # Ideas lifted (not code) from macmon (MIT), nvitop (Apache-2.0), homelab-monitor (MIT) and hw-smi (ideas only, custom
+    # licence): one card shape, eighth-block sparklines with avg/max, heat colours, and "not readable" instead of a fake 0.
+    # Linux hosts: one POSIX/BusyBox-safe ssh probe, no sudo: nvidia-smi (NVIDIA), /sys/class/drm amdgpu files (AMD),
+    # i915 frequency + RC6 idle residency (Intel iGPU: busy % = 1 - idle time / wall time between two samples).
+    # Mac: macmon serve on 127.0.0.1:9090 (power, temp, freq; LaunchAgent) with ioreg as the no-install fallback.
+    # Config: gpu_hosts = [["ssh target", "label"], ...] (default: remote_host, storage_host, nuc_host).
+    GPU_PROBE = r"""
+if command -v nvidia-smi >/dev/null 2>&1; then
+ o=$(nvidia-smi --query-gpu=pci.bus_id,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null)
+ [ -z "$o" ] && o=$(nvidia-smi --query-gpu=pci.bus_id,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null)
+ echo "$o" | sed '/^$/d; s/^/NV|/'
+ nvidia-smi --query-compute-apps=gpu_bus_id,pid,used_memory --format=csv,noheader,nounits 2>/dev/null | while IFS=, read b p m; do
+  echo "NP|$b|$m|$(tr '\000' ' ' < /proc/$(echo $p)/cmdline 2>/dev/null | cut -c1-160)"; done
+fi
+for c in /sys/class/drm/card[0-9]*; do case "$c" in *-*) continue;; esac; d=$c/device; [ -r $d/vendor ] || continue
+ case $(cat $d/vendor) in
+ 0x1002) h=$(ls -d $d/hwmon/hwmon* 2>/dev/null | head -1)
+  echo "AMD|${c##*/}|$(cat $d/device)|$(cat $d/gpu_busy_percent 2>/dev/null)|$(cat $d/mem_info_vram_used 2>/dev/null)|$(cat $d/mem_info_vram_total 2>/dev/null)|$(cat $h/temp1_input 2>/dev/null)|$(cat $h/power1_average 2>/dev/null || cat $h/power1_input 2>/dev/null)";;
+ 0x8086) echo "INTEL|${c##*/}|$(cat $d/device)|$(cat $c/gt_act_freq_mhz 2>/dev/null)|$(cat $c/gt_max_freq_mhz 2>/dev/null)|$(cat $c/power/rc6_residency_ms 2>/dev/null)";;
+ esac; done
+echo "UP|$(cut -d' ' -f1 /proc/uptime)"
+for h in /sys/class/hwmon/hwmon*; do case "$(cat $h/name 2>/dev/null)" in coretemp|k10temp) echo "PKG|$(cat $h/temp1_input 2>/dev/null)"; break;; esac; done
+"""
+    INTEL_NAMES = {"0x3ea0": "Intel UHD 620", "0x5917": "Intel UHD 620", "0x9b41": "Intel UHD 620", "0x9bca": "Intel UHD 620", "0x3e92": "Intel UHD 630", "0x9a49": "Intel Iris Xe",
+                   "0x46a6": "Intel Iris Xe", "0x4680": "Intel UHD 770"}
+
+    @staticmethod
+    def _num(x, scale=1.0):
+        try:
+            return round(float(x) * scale, 1)
+        except (TypeError, ValueError):
+            return None
+
+    def _gpu_linux(self, target, label):
+        txt = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, self.GPU_PROBE], timeout=15) or ""
+        cards, procs, up, pkg = [], {}, None, None
+        for ln in txt.splitlines():
+            f = ln.split("|")
+            if f[0] == "UP":
+                up = self._num(f[1])
+            elif f[0] == "PKG":
+                pkg = self._num(f[1], 0.001)
+            elif f[0] == "NP" and len(f) >= 4:
+                procs.setdefault(f[1].strip().lower()[-12:], []).append(
+                    {"label": self._client_label(f[3].strip()) if f[3].strip() else "(container process)", "mem_gb": self._num(f[2], 1 / 1024)})
+        prev = getattr(self, "_gpu_rc6", {})
+        for ln in txt.splitlines():
+            f = ln.split("|")
+            if f[0] == "NV":
+                v = [x.strip() for x in f[1].split(",")]
+                if len(v) < 6:
+                    continue
+                c = {"vendor": "nvidia", "name": v[1], "util": self._num(v[2]), "mem_used_gb": self._num(v[3], 1 / 1024),
+                     "mem_total_gb": self._num(v[4], 1 / 1024), "temp_c": self._num(v[5]),
+                     "power_w": self._num(v[6]) if len(v) > 6 else None, "power_max_w": self._num(v[7]) if len(v) > 7 else None,
+                     "procs": procs.get(v[0].lower()[-12:], []), "id": v[0]}
+                if c["power_w"] is None:
+                    c["na"] = {"power": "not reported by this card"}
+                cards.append(c)
+            elif f[0] == "AMD" and len(f) >= 8:
+                cards.append({"vendor": "amd", "name": "AMD Radeon " + f[2], "util": self._num(f[3]), "mem_used_gb": self._num(f[4], 2**-30),
+                              "mem_total_gb": self._num(f[5], 2**-30), "temp_c": self._num(f[6], 0.001), "power_w": self._num(f[7], 1e-6),
+                              "procs": [], "id": f[1], "na": {"procs": "per-process VRAM not read yet"}})
+            elif f[0] == "INTEL" and len(f) >= 6:
+                key = target + f[1]; rc6 = self._num(f[5]); util = None
+                if rc6 is not None and up is not None:
+                    p0 = prev.get(key)
+                    if p0 and up > p0[1]:
+                        util = max(0.0, min(100.0, round(100 * (1 - (rc6 - p0[0]) / ((up - p0[1]) * 1000)), 1)))
+                    prev[key] = (rc6, up)
+                cards.append({"vendor": "intel", "name": self.INTEL_NAMES.get(f[2], "Intel iGPU " + f[2]), "util": util,
+                              "freq_mhz": self._num(f[3]), "freq_max_mhz": self._num(f[4]), "temp_c": pkg, "temp_is_pkg": True,
+                              "mem_used_gb": None, "mem_total_gb": None, "power_w": None, "procs": [], "id": f[1],
+                              "na": {"mem": "shared with the CPU", "power": "needs root (RAPL)", "util": "from idle time" if util is not None else "warming up (2 samples)"}})
+        self._gpu_rc6 = prev
+        for c in cards:
+            c["host"] = label
+        return cards, bool(txt.strip())
+
+    def _gpu_mac(self):
+        c = {"vendor": "apple", "host": self.c.get("mac_label", "Mac"), "id": "agx", "procs": [], "na": {}}
+        c["name"] = (sh(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]) or "Apple GPU").strip()
+        io = sh(["/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]) or ""
+        um = re.search(r'"In use system memory"=(\d+)', io); gm = re.search(r'"Device Utilization %"=(\d+)', io)
+        c["mem_used_gb"] = round(int(um.group(1)) / 2**30, 1) if um else None
+        c["mem_total_gb"] = None; c["na"]["mem"] = "unified memory, shared with the CPU"
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/json" % int(self.c.get("macmon_port", 9090)), timeout=2) as r:
+                m = json.load(r)
+            c["util"] = round(100 * float(m.get("gpu_active_ratio") or 0), 1)
+            c["power_w"] = self._num(m.get("gpu_power")); c["temp_c"] = self._num((m.get("temp") or {}).get("gpu_temp_avg"))
+            c["freq_mhz"] = self._num(m.get("gpu_freq_mhz")); c["src"] = "macmon"
+        except Exception:
+            c["util"] = int(gm.group(1)) if gm else None
+            c["power_w"] = c["temp_c"] = None; c["src"] = "ioreg"
+            c["na"].update({"power": "needs macmon", "temp": "needs macmon"})
+        try:   # gpu_users(): {"procs": [{label, cpu_pct}], "models": [{name, vram_gb}], "jobs": [label]}
+            gu = self.gpu_users() or {}
+            c["procs"] = ([{"label": m["name"], "mem_gb": m.get("vram_gb")} for m in gu.get("models") or []] +
+                          [{"label": "%s (CPU %d%%)" % (u["label"], u.get("cpu_pct") or 0)} for u in gu.get("procs") or []])[:4]
+        except Exception:
+            c["procs"] = []
+        return c
+
+    def gpu_cards(self):
+        """Every GPU on every host as one card shape. A background sampler (10 s) keeps 60 points of use % per card."""
+        if not getattr(self, "_gpu_thread", False):
+            self._gpu_thread = True
+            self._gpu_hist, self._gpu_last = {}, {"cards": [], "hosts": [], "at": None}
+            def loop():
+                while True:
+                    try:
+                        hs = self.c.get("gpu_hosts") or [[h, l] for h, l in ((self.c.get("remote_host"), "GPU host"),
+                                                         (self.c.get("storage_host"), "storage host"), (self.c.get("nuc_host"), "NUC")) if h]
+                        res, th = {}, []
+                        def one(t, l):
+                            res[t] = self._gpu_linux(t, l)
+                        for t, l in hs:
+                            th.append(threading.Thread(target=one, args=(t, l), daemon=True)); th[-1].start()
+                        for x in th:
+                            x.join(20)
+                        cards = [self._gpu_mac()]
+                        hosts = [{"label": self.c.get("mac_label", "Mac"), "ok": True}]
+                        for t, l in hs:
+                            cs, ok = res.get(t, ([], False))
+                            cards += cs; hosts.append({"label": l, "ok": ok, "gpus": len(cs)})
+                        for c in cards:
+                            k = c["host"] + "|" + str(c.get("id"))
+                            h = self._gpu_hist.setdefault(k, [])
+                            h.append(c.get("util")); del h[:-60]
+                            c["hist"] = h[:]
+                        self._gpu_last = {"cards": cards, "hosts": hosts, "at": time.strftime("%H:%M:%S")}
+                    except Exception as e:
+                        self._gpu_last["error"] = str(e)[:200]
+                    time.sleep(10)
+            threading.Thread(target=loop, daemon=True).start()
+        return self._gpu_last
+
+    def sorty_runs(self):
+        """2026-11-15 (Dan: "fix the board so it names the job"): live desktop_sort.py runs on this Mac, any folder.
+        SRC/DEST come from the process environment (ps eww; defaults = the script's), progress from DEST/plan.log.
+        Cached 10 s. -> [{pid, mode, src, dest, n, total, elapsed_s}]"""
+        t, v = getattr(self, "_sorty", (0, None))
+        if v is not None and time.time() - t < 10:
+            return v
+        v = []
+        for l in (sh(["ps", "-Ao", "pid=,etime=,args="], timeout=6) or "").splitlines():
+            f = l.split(None, 2)
+            m = re.search(r"desktop_sort\.py(?:\s+(plan|apply|verify|trash))?", f[2]) if len(f) == 3 else None
+            if not m or "ython" not in f[2].split()[0]:
+                continue
+            env = sh(["ps", "eww", "-o", "command=", "-p", f[0]], timeout=4) or ""
+            g = lambda k, d: (re.search(r"\s" + k + r"=(\S+)", env) or [None, d])[1]
+            r = {"pid": int(f[0]), "mode": m.group(1) or "plan", "src": g("SRC", "~/Desktop"), "dest": g("DEST", DATA2 + "/_desktop_sorted_2026-11-07"),
+                 "n": None, "total": None, "elapsed_s": self._etime(f[1])}
+            try:
+                with open(os.path.join(r["dest"], "plan.log"), "rb") as fh:
+                    fh.seek(0, 2); fh.seek(max(0, fh.tell() - 2000))
+                    pm = re.findall(r"planned (\d+)/(\d+)", fh.read().decode(errors="ignore"))
+                if pm and r["mode"] == "plan":
+                    r["n"], r["total"] = int(pm[-1][0]), int(pm[-1][1])
+            except OSError:
+                pass
+            v.append(r)
+        self._sorty = (time.time(), v)
+        return v
+
+    @staticmethod
+    def _sorty_text(r):
+        return f"S.O.R.T.Y. {r['mode']}: {r['src']}" + (f", {r['n']}/{r['total']}" if r["total"] else "")
+
     def _client_label(self, args):
+        if "desktop_sort.py" in args:
+            m = re.search(r"desktop_sort\.py(?:\s+(\w+))?", args); mode = (m.group(1) if m else None) or "plan"
+            r = next((x for x in self.sorty_runs() if x["mode"] == mode), None)
+            if r:
+                return f"desktop_sort.py {mode} ({self._sorty_text(r)})"
         for pat, lab in self.c.get("ollama_now", {}).get("labels", []):
             if re.search(pat, args): return lab
         for key, lab in self.c.get("recon_jobs", {}).get("jobs", []):
@@ -645,7 +847,8 @@ class Board:
             e = [int(x) for x in et.replace("-", ":").split(":") if x.isdigit()]; e = [0] * (4 - len(e)) + e
             return e[0] * 86400 + e[1] * 3600 + e[2] * 60 + e[3]
         mac_clients = [{"from": "mac", "to": h, "label": self._client_label(procs[p][2]), "elapsed_s": etime_s(procs[p][1])}
-                       for p, h in cl.items() if p in procs and not re.search(r"ollama (serve|runner)|gptoss_shim", procs[p][2])]
+                       for p, h in cl.items() if p in procs and not re.search(r"ollama (serve|runner)|gptoss_shim", procs[p][2])
+                       and not re.search(self.c.get("ollama_now", {}).get("skip_clients", r"agentsview|[Dd]ocker|\bpmb\b"), procs[p][2])]
         hosts.append({"host": "mac", "models": mm, "gpu": mgpu, "runner_cpu": round(runner, 1),
                       "clients": [c for c in mac_clients if c["to"] == "mac"]})
         # the GPU host (one ssh: loaded models, GPU, open requests and the client processes)
@@ -758,10 +961,28 @@ class Board:
             elif lines:   # else the last finished piece (log line minus its time stamp)
                 stage += " · last: " + re.sub(r"^\S+ ", "", lines[-1])[:120]
             left = int(el / n * (total - n)) if total and n > 1 else None
+            # 2026-11-21 (Dan: "fix the board time left estimate"): a feed log that starts mid-job (Blink cloud pull,
+            # 22k of 120k done when its status log began) made el/n say "3 min". Same method as the 11/16 notice-row
+            # fix: rate from the timestamped "N/M" lines of the last 30 minutes, when there are two that moved.
+            try:
+                pts = []
+                for ln in lines[-40:]:
+                    m_ = re.search(r"(20\d\d-\d\d-\d\d \d\d:\d\d:\d\d).*?\b(\d{1,7})/(\d{1,7})\b", ln)
+                    if m_ and 0 < int(m_.group(3)) >= int(m_.group(2)):
+                        pts.append((time.mktime(time.strptime(m_.group(1), "%Y-%m-%d %H:%M:%S")), int(m_.group(2)), int(m_.group(3))))
+                pts = [p for p in pts if p[2] == pts[-1][2] and time.time() - p[0] <= 1800][-8:] if pts else []
+                if len(pts) >= 2 and pts[-1][0] > pts[0][0] and pts[-1][1] > pts[0][1]:
+                    per_s = (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0])
+                    left = int((pts[-1][2] - pts[-1][1]) / per_s)
+            except Exception: pass
             host = self.batch_host(name, rest)
             jobs.append({"label": name, "stage": self.redact(stage) if self.redact else stage, "elapsed_s": el, "host": host,
                          "pct": int(100 * n / total) if total else None, "est": left is not None, "left_s": left,
                          "pids": pids if host == "mac" else []})
+        for r in self.sorty_runs():   # 2026-11-15: a live S.O.R.T.Y. run is a job row, whatever folder it sorts
+            jobs.append({"label": f"S.O.R.T.Y. sort ({r['mode']}): {r['src']} to {r['dest']}", "stage": (f"planned {r['n']} of {r['total']}" if r["total"] else "running") + " · local model on the Mac GPU",
+                         "elapsed_s": r["elapsed_s"], "pids": [str(r["pid"])], "pct": int(100 * r["n"] / r["total"]) if r["total"] else None, "est": False,
+                         "left_s": int(r["elapsed_s"] / r["n"] * (r["total"] - r["n"])) if r["total"] and r["n"] else None})
         for j in jobs:
             j.setdefault("host", "mac")
             j.update(self.usage_pids(j.pop("pids", []), "mj_" + j["label"])); j["limit"] = self.limit_of(j) if "cpu" in j else ""
@@ -787,7 +1008,7 @@ class Board:
         PULL_LOG 'content://X rows=N'; pictures / videos / recordings / tasks by file type in SHA256SUMS*.txt).
         Counts only. Grouped by serial in the folder name. Recomputed in the background when a pull folder changes."""
         pc = self.c.get("phones", {})
-        root = pc.get("root", "/Volumes/2TB/backups")
+        root = pc.get("root", DATA2 + "/backups")
         dirs = [d for d in glob.glob(os.path.join(root, "_phone_*")) if os.path.isdir(d)]
         sig = (len(dirs), max([os.path.getmtime(d) for d in dirs] or [0]))
         cur = getattr(self, "_phones", (None, []))
@@ -854,7 +1075,9 @@ class Board:
                 lines = [x for x in lines if not re.fullmatch(r"left=\d+", x)]
                 now = lines[-1] if lines else now
             state = "done" if left == 0 else "open"
-            out.append({"name": it["name"], "why": it.get("why", ""), "who": it.get("who", "agent"), "state": state,
+            # 2026-11-25 (Dan: "job board should popup - needs your eye clickable link to page for review"): url = the page
+            # to open (a /f/<abs path> file under the review root, or any http link); the row's name becomes the link.
+            out.append({"name": it["name"], "why": it.get("why", ""), "who": it.get("who", "agent"), "state": state, "url": it.get("url", ""),
                         "left": left, "now": self.redact(now[:160]) if self.redact else now[:160]})
         out.sort(key=lambda x: x["state"] == "done")
         self._staged = (time.time(), out)
@@ -864,7 +1087,7 @@ class Board:
         """2026-11-09 (Dan): P.A.P.E. paper scans. Batches under [pape].root, what each scan holds (pages, OCR words),
         whether it was processed (searchable + PDF/UA + briefs), and what is running now."""
         pc = self.c.get("pape", {})
-        root = pc.get("root", "/Volumes/2TB/backups/_paper_scans")
+        root = pc.get("root", DATA2 + "/backups/_paper_scans")
         proc = os.path.join(root, "pape_processing")
         done = {}
         for d in glob.glob(os.path.join(proc, "*", "*_*")):
@@ -928,6 +1151,113 @@ class Board:
         page = PAGE_HEAD.replace("__TITLE__", "P.A.P.E. scans") + body + "</body></html>"
         return self.redact(page) if self.redact else page
 
+    def temps_page(self, hours=24):
+        """2026-11-19 (Dan: "chart the temps to job board so i can know how much big jobs cook my guts"): room
+        temperatures from old phones (scripts/room_temp_logger.sh -> log_clog/room_temp.csv) over machine load
+        (log_clog/machine_load.csv: MRGPU GPU watts/temp, Tower and Mac load, heavy jobs). Server-side SVG, no JS."""
+        import csv as _csv, datetime as _dt
+        e = lambda x: html.escape(str(x if x is not None else ""))
+        LC = os.environ.get("LOG_CLOG", _lp("log_clog", DATA2 + "/logs"))
+        now = _dt.datetime.now(); t0 = now - _dt.timedelta(hours=hours)
+        def rows(fn):
+            try:
+                out = []
+                for r in _csv.DictReader(open(os.path.join(LC, fn))):
+                    try:
+                        r["_t"] = _dt.datetime.strptime(r["time"], "%Y-%m-%d %H:%M:%S")
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if r["_t"] >= t0:
+                        out.append(r)
+                return out
+            except OSError:
+                return []
+        R, M = rows("room_temp.csv"), rows("machine_load.csv")
+        f = lambda v: float(v) if v not in (None, "") and re.fullmatch(r"-?[0-9.]+", str(v)) else None
+        W, H, L, T = 980, 230, 46, 14
+        X = lambda t: L + (t - t0).total_seconds() / (hours * 3600) * (W - L - 10)
+        cols = ["#7fd4ff", "#ffb347", "#b48cff", "#7ee08a", "#ff6b8b", "#e0d76a"]
+        def axis(lo, hi, unit, n=5):
+            g = ""
+            for i in range(n + 1):
+                v = lo + (hi - lo) * i / n; y = T + (H - T - 22) * (1 - i / n)
+                g += f'<line x1="{L}" x2="{W-10}" y1="{y:.1f}" y2="{y:.1f}" stroke="#ffffff14"/><text x="{L-6}" y="{y+4:.1f}" text-anchor="end" font-size="11" fill="#9aa">{v:.0f}{unit}</text>'
+            for hh in range(0, hours + 1, max(1, hours // 8)):
+                tt = t0 + _dt.timedelta(hours=hh); x = X(tt)
+                g += f'<text x="{x:.1f}" y="{H-4}" text-anchor="middle" font-size="11" fill="#9aa">{tt:%H:%M}</text>'
+            return g
+        def Y(v, lo, hi):
+            return T + (H - T - 22) * (1 - (v - lo) / ((hi - lo) or 1))
+        # heavy-job bands (same on both charts)
+        bands, cur = [], None
+        for r in M:
+            hj = (r.get("heavy_jobs") or "").strip()
+            if hj and (not cur or cur[2] != hj):
+                if cur: bands.append(cur)
+                cur = [r["_t"], r["_t"], hj]
+            elif hj and cur:
+                cur[1] = r["_t"]
+            elif not hj and cur:
+                cur[1] = r["_t"]; bands.append(cur); cur = None
+        if cur: cur[1] = now; bands.append(cur)
+        bandsvg = "".join(f'<rect x="{X(a):.1f}" y="{T}" width="{max(2, X(b) - X(a)):.1f}" height="{H-T-22}" fill="#ff8a3d22"><title>{e(lbl)}</title></rect>' for a, b, lbl in bands)
+        # chart 1: room temps (est. room C); charging readings drawn hollow (a charger warms the phone)
+        rooms = list(dict.fromkeys(r["room"] for r in R if f(r.get("est_room_c")) is not None))
+        F = lambda c: c * 9 / 5 + 32  # Dan 11/19: "can temps show in F please"
+        vals = [F(f(r["est_room_c"])) for r in R if f(r.get("est_room_c")) is not None]
+        lo, hi = (min(vals) - 2, max(vals) + 2) if vals else (60, 95)
+        c1, leg1 = "", ""
+        for i, rm in enumerate(rooms):
+            pts = [(X(r["_t"]), Y(F(f(r["est_room_c"])), lo, hi), r.get("charging") == "yes") for r in R if r["room"] == rm and f(r.get("est_room_c")) is not None]
+            col = cols[i % len(cols)]
+            c1 += f'<polyline fill="none" stroke="{col}" stroke-width="2" points="{" ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pts)}"/>'
+            c1 += "".join(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.6" fill="{"none" if ch else col}" stroke="{col}"/>' for x, y, ch in pts)
+            last = [r for r in R if r["room"] == rm][-1]
+            lc = f(last.get("est_room_c"))
+            reading = f"{F(lc):.0f} &deg;F" if lc is not None else "offline"
+            leg1 += f'<span style="color:{col}">&#9632; {e(rm)}: <b>{reading}</b>{" (charging)" if last.get("charging") == "yes" else ""}</span> &nbsp; '
+        # Blink cameras' own temperature sensors (scripts/blink_temps.py -> blink_temps.csv, already in F), dashed
+        B = [r for r in rows("blink_temps.csv") if f(r.get("temp_f")) is not None]
+        if B:
+            bv = [f(r["temp_f"]) for r in B]
+            lo, hi = min(lo, min(bv) - 2), max(hi, max(bv) + 2)
+            c1 = ""  # redraw the phone lines on the widened scale
+            for i, rm in enumerate(rooms):
+                pts = [(X(r["_t"]), Y(F(f(r["est_room_c"])), lo, hi), r.get("charging") == "yes") for r in R if r["room"] == rm and f(r.get("est_room_c")) is not None]
+                col = cols[i % len(cols)]
+                c1 += f'<polyline fill="none" stroke="{col}" stroke-width="2" points="{" ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pts)}"/>'
+                c1 += "".join(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.6" fill="{"none" if ch else col}" stroke="{col}"/>' for x, y, ch in pts)
+            for j, cam in enumerate(dict.fromkeys(r["camera"] for r in B)):
+                col = cols[(len(rooms) + j) % len(cols)]
+                pts = [(X(r["_t"]), Y(f(r["temp_f"]), lo, hi)) for r in B if r["camera"] == cam]
+                c1 += f'<polyline fill="none" stroke="{col}" stroke-width="1.6" stroke-dasharray="5 4" points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in pts)}"/>'
+                leg1 += f'<span style="color:{col}">&#9476; Blink {e(cam)}: <b>{f([r for r in B if r["camera"] == cam][-1]["temp_f"]):.0f} &deg;F</b></span> &nbsp; '
+        svg1 = f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" aria-label="Room temperatures">{axis(lo, hi, "&#176;")}{bandsvg}{c1}</svg>'
+        # chart 2: machines (0-100 scale: GPU watts, GPU C, Tower/Mac/MRGPU load x10, CPU C)
+        series = [("MRGPU GPU watts", "mrgpu_gpu_w", "w"), ("MRGPU GPU °F", "mrgpu_gpu_c", "f"), ("MRGPU CPU °F", "mrgpu_cpu_c", "f"),
+                  ("Tower CPU °F", "tower_cpu_c", "f"), ("Tower load ×20", "tower_load1", 20), ("Mac load ×20", "mac_load1", 20)]
+        conv = lambda v, sc: F(v) if sc == "f" else (v if sc == "w" else v * sc)
+        c2, leg2 = "", ""
+        for i, (nm, k, sc) in enumerate(series):
+            pts = [(X(r["_t"]), Y(min(200, conv(f(r.get(k)), sc)), 0, 200)) for r in M if f(r.get(k)) is not None]
+            if not pts: continue
+            col = cols[i % len(cols)]
+            c2 += f'<polyline fill="none" stroke="{col}" stroke-width="2" points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in pts)}"/>'
+            lv = f([r for r in M if f(r.get(k)) is not None][-1].get(k))
+            shown = f"{F(lv):.0f}" if sc == "f" else f"{lv:g}"
+            leg2 += f'<span style="color:{col}">&#9632; {e(nm)}: <b>{shown}</b></span> &nbsp; '
+        svg2 = f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" aria-label="Machine load">{axis(0, 200, "")}{bandsvg}{c2}</svg>'
+        jobs = "".join(f'<li><b>{a:%H:%M}&ndash;{b:%H:%M}</b> {e(lbl)}</li>' for a, b, lbl in bands[-12:]) or "<li>none in this window</li>"
+        rng = " · ".join(f'<a href="/temps?h={h}">{h} h</a>' for h in (6, 24, 72, 168))
+        body = (f'<h1>Temps vs. big jobs</h1><div class="muted">Room temperatures from old phones (°F, battery minus a set offset; hollow dots = phone charging, reads warm; dashed = Blink camera sensors) '
+                f'and machine load, every 5 min. Orange bands = a heavy job held a machine slot. Window: last {hours} h · {rng} · <a href="/">Back to the board</a></div>'
+                f'<section><b>Rooms</b><div class="small" style="margin:.3em 0">{leg1 or "no room readings yet"}</div>{svg1}</section>'
+                f'<section><b>Machines</b><div class="small" style="margin:.3em 0">{leg2 or "no machine readings yet"}</div>{svg2}</section>'
+                f'<section><b>Heavy jobs in this window</b><ul class="small">{jobs}</ul></section>'
+                '<script>setTimeout(()=>location.reload(),300000)</script>')
+        page = PAGE_HEAD.replace("__TITLE__", "Temps") + body + "</body></html>"
+        return self.redact(page) if self.redact else page
+
     def lane_action(self, i, k=0):
         """2026-11-09 (Dan: "button press to run to approve the plan"): run [[lane_streams]][i].action.cmd once, detached.
         Only when the lane currently offers the button (its 'when' regex matches), so a double click cannot start it twice."""
@@ -955,6 +1285,9 @@ class Board:
         for i, st in enumerate(self.c.get("lane_streams", [])):
             txt = sh(["/bin/sh", "-c", st["cmd"]], timeout=12)
             lines = [x.strip() for x in (txt or "").splitlines() if x.strip()]
+            if st.get("sorty") and self.sorty_runs():   # 2026-11-15: follow the live run, whatever folder (the config probe knows only the Desktop run)
+                r = self.sorty_runs()[0]
+                lines = ["age=0", {"plan": "Planning", "apply": "Moving"}.get(r["mode"], "Checking") + f": {r['src']} to {r['dest']}" + (f", {r['n']} of {r['total']} planned" if r["total"] else "")]
             age = next((int(x[4:]) for x in lines if re.fullmatch(r"age=\d+", x)), None)
             # 2026-11-09 (Dan: "idle (no update) in red ... some jobs are finished"): work left = 'left=<n>' from the probe,
             # or [pipeline name, stage numbers] (pipeline_left), or progress job name prefixes (progress_left).
@@ -989,9 +1322,408 @@ class Board:
             acts = st.get("actions") or ([st["action"]] if st.get("action") else [])
             shown = [{"i": i, "k": k, "label": a.get("label", "Run"), "confirm": a.get("confirm", "")}
                      for k, a in enumerate(acts) if re.search(a.get("when", "."), now)]
-            out.append({"host": st.get("host", "mac"), "name": st["name"], "state": state, "left": left,
+            out.append({"host": st.get("host", "mac"), "name": st["name"], "state": state, "left": left, "_age": age,
                         "now": self.redact(now[:160]) if self.redact else now[:160], "extra": extra[-2:], "actions": shown})
+        # 2026-11-15 (Dan: "job board shows m4rv as up, no work, but 99% gpu"): jobs that announced themselves
+        # (job notices, grokcode scripts/jobrun.sh) show under their machine too, so a busy machine never reads "no work".
+        for n_ in self.notices():
+            out.append({"host": n_.get("host", "mac"), "name": n_.get("label", "job"), "state": ("paused (process stopped)" + (f" · {n_['_pause']['reason'][:80]} · since {time.strftime('%m/%d %H:%M', time.localtime(n_['_pause']['since']))}" if n_.get("_pause") else " · no reason recorded: scripts/jobpause.sh record")) if n_.get("_stopped") else ("running · STALE: no log line for " + str(n_["_log_age"] // 60) + " min" if n_.get("_stale") else "running"), "left": None,
+                        "pct": n_["_pct"], "left_s": n_["_left_s"], "now": n_["_prog"] or n_["_last"], "extra": [f"from: {n_['origin'][:120]}"] if n_.get("origin") else [], "actions": []})
+        for d_ in self.done_hour():
+            mins = max(1, int((d_["ended"] - d_["started"]) / 60))
+            out.append({"host": d_["host"], "name": d_["label"], "state": "done", "left": 0, "_age": int(time.time() - d_["ended"]),
+                        "now": "Finished " + time.strftime("%H:%M", time.localtime(d_["ended"])) + f" after {mins} min" + (" · " + d_["last"] if d_.get("last") else ""),
+                        "extra": [f"from: {d_['origin'][:120]}"] if d_.get("origin") else [], "actions": []})
+        idle = [x for x in out if x["state"] == "done" and (x.get("_age") is None or x["_age"] > 3600) and not x.get("actions")]
+        self._lanes_idle = [{"host": x["host"], "name": x["name"]} for x in idle]
+        out = [x for x in out if x not in idle]
         self._lanes = (time.time(), out)
+        return out
+
+    def done_hour(self, window=3600):
+        """Announced jobs (jobrun.sh notices) that ended in the last hour (or `window` seconds), newest first, each with its log's last line."""
+        nd_ = self.c.get("recon_jobs", {}).get("notice_dir", ""); out = []
+        try:
+            for ln in open(os.path.join(nd_, "_finished.jsonl")).read().splitlines()[-200:]:
+                d_ = json.loads(ln)
+                if time.time() - d_.get("ended", 0) <= window:
+                    try:
+                        with open(d_["log"], "rb") as lf:
+                            lf.seek(max(0, os.path.getsize(d_["log"]) - 2000)); tl = [x for x in lf.read().decode("utf-8", "replace").strip().splitlines() if x.strip()]
+                        d_["last"] = (self.redact(tl[-1][:110]) if self.redact else tl[-1][:110]) if tl else ""
+                    except Exception: d_["last"] = ""
+                    out.append(d_)
+        except Exception: pass
+        return sorted(out, key=lambda x: -x["ended"])
+
+    def jobs_truth(self, apply=False):
+        """2026-11-22 (Dan: "job board know purview of paused and stale items to sanity check the stale for automated
+        updates without hinderance on other jobs"; CVE-FAUX-2026-0921). One answer an agent reads BEFORE it says a job is
+        running / paused / dead: every announced job with state, why, since, resume condition and whether it is ready.
+        apply=True (the 120 s loop): a paused job with auto=true whose resume_when test passes is resumed, but only when
+        no network hold is on and no other unpaused heavy job runs on the same host. Pause records whose job is gone are
+        moved to _paused/_orphans.jsonl.
+        2026-11-23 ("can job board watch for paused items and cancel and reque vs gpu holding and queue borking"): a pause
+        (SIGSTOP) frees no memory and no GPU, so a paused Mac job is shown with the memory it still holds (held_mb). A job
+        started with jobrun.sh --requeue-ok (safe to cancel and start again) that is paused, holds REQUEUE_HELD_MB or more
+        and is not ready after REQUEUE_AFTER_S is cancelled and queued (jobpause.sh requeue); records in _requeue/ are
+        started again here when their test passes, one per host per pass. No other job is ever killed here.
+        The resume tests run with /usr/sbin on PATH: under launchd `sysctl` was not found, so a swap test never passed."""
+        REQUEUE_HELD_MB, REQUEUE_AFTER_S = 2000, 600
+        # 2026-11-25 (Dan: "if held for jobs on job board, can they be tried again after 15 min unless strictly paused for
+        # safety or user reasons"): a pause record without "strict" (jobpause.sh --strict safety|user) is a hold. After
+        # RETRY_HOLD_S it is tried again on every pass: resumed if its resume_when passes (or it has none), no network
+        # hold is on and no other heavy job runs on that host. Strict pauses keep the old rule (auto + resume_when only).
+        # Old records with no "strict" key are treated as strict, so nothing paused before this rule starts by surprise.
+        RETRY_HOLD_S = 900
+        env_ = dict(os.environ, PATH="/usr/sbin:/sbin:/usr/bin:/bin:/opt/homebrew/bin:" + os.environ.get("PATH", ""))
+        nd_ = self.c.get("recon_jobs", {}).get("notice_dir", ""); pdir = os.path.join(nd_, "_paused") if nd_ else ""
+        now = time.time(); jobs = []; notes = []
+        ns = self.notices()
+        live = {n_["pid"] for n_ in ns}
+        try: hold = bool((self.net_hold_status() or {}).get("hold"))
+        except Exception: hold = False
+        busy = {}
+        for n_ in ns:
+            if not n_.get("_stopped") and n_.get("heavy"):
+                busy.setdefault(n_.get("host", "mac"), []).append(n_.get("label", "job"))
+        held = {}
+        if any(n_.get("_stopped") and n_.get("host", "mac") == "mac" for n_ in ns):
+            try:
+                for ln in subprocess.run(["/usr/bin/top", "-l", "1", "-stats", "pid,mem"], capture_output=True, text=True, timeout=20).stdout.splitlines():
+                    m_ = re.match(r"\s*(\d+)\s+(\d+(?:\.\d+)?)([KMG])", ln)
+                    if m_: held[int(m_.group(1))] = float(m_.group(2)) * {"K": 1 / 1024, "M": 1, "G": 1024}[m_.group(3)]
+            except Exception: pass
+        for n_ in ns:
+            pr = n_.get("_pause") or {}
+            j = {"label": n_.get("label", "job"), "host": n_.get("host", "mac"), "pid": n_["pid"], "log": n_.get("log", ""), "key": self.job_key(n_), "requeue_ok": bool(n_.get("requeue")),
+                 "log_age_s": n_.get("_log_age"), "progress": n_.get("_prog") or "", "last": n_.get("_last", "")}
+            if n_.get("_stopped"):
+                j.update(state="paused", reason=pr.get("reason", "no reason recorded"), since=pr.get("since"),
+                         resume_when=pr.get("resume_when", ""), auto=bool(pr.get("auto")), ready=None)
+                if j["since"]: j["paused_h"] = round((now - j["since"]) / 3600, 1)
+                j["strict"] = pr.get("strict", "legacy") if pr else ""
+                j["hold_retry"] = bool(pr) and not j["strict"] and now - (j["since"] or now) >= RETRY_HOLD_S
+                if j["resume_when"]:
+                    try: j["ready"] = subprocess.run(["/bin/sh", "-c", j["resume_when"]], capture_output=True, timeout=15, env=env_).returncode == 0
+                    except Exception: j["ready"] = None
+                elif j["hold_retry"]: j["ready"] = True
+                if held and j["host"] == "mac":
+                    j["held_mb"] = int(sum(held.get(int(p_), 0) for p_ in pr.get("pids", [n_["pid"]])))
+                    if j["held_mb"] >= REQUEUE_HELD_MB and not j["ready"]:
+                        gb = f"{j['held_mb'] / 1024:.1f} GB"
+                        jp = os.path.join(os.path.dirname(n_.get("jobrun") or ""), "jobpause.sh")
+                        if n_.get("requeue") and n_.get("argv") and os.path.exists(jp) and now - (j["since"] or now) >= REQUEUE_AFTER_S:
+                            if apply:
+                                try:
+                                    subprocess.run(["bash", jp, "requeue", str(n_["pid"]), "--reason", f"board: paused and holding {gb} of memory; cancelled, starts again by itself ({j['reason'][:120]})",
+                                                    "--resume-when", j["resume_when"]], capture_output=True, timeout=30, env=env_)
+                                    j["state"] = "cancelled, queued to start again"; jobs.append(j); continue
+                                except Exception as ex: notes.append(f"{j['label']}: cancel-and-requeue failed: {ex}")
+                        else:
+                            notes.append(f"{j['label']}: paused but still holds {gb} of memory (a pause frees none). " +
+                                         ("It is cancelled and queued after 10 minutes." if n_.get("requeue") else "It was not started with --requeue-ok: end it by hand to get the memory back."))
+                if not pr: notes.append(f"{j['label']}: paused with no reason recorded (scripts/jobpause.sh record {n_['pid']} --reason ...)")
+                elif j["ready"]:
+                    others = [x for x in busy.get(j["host"], []) if x != j["label"]]
+                    if hold: notes.append(f"{j['label']}: ready to resume, waiting for the network hold to end")
+                    elif others: notes.append(f"{j['label']}: ready to resume, waiting for {others[0]} on {j['host']}")
+                    elif (j["auto"] or j["hold_retry"]) and apply:
+                        try:
+                            for p_ in pr.get("pids", [n_["pid"]]):
+                                try: os.kill(int(p_), signal.SIGCONT)
+                                except ProcessLookupError: pass    # 2026-11-23: one recorded pid had ended, so the rest stayed stopped and the record stayed
+                            with open(os.path.join(pdir, "_resumed.jsonl"), "a") as f_:
+                                f_.write(json.dumps({"notice_pid": n_["pid"], "label": j["label"], "resumed": now, "how": "board 15-min hold retry" if j["hold_retry"] and not j["auto"] else "board auto (resume_when passed)"}) + "\n")
+                            os.remove(os.path.join(pdir, f"{n_['pid']}.json")); j["state"] = "resumed now"
+                        except Exception as ex: notes.append(f"{j['label']}: auto-resume failed: {ex}")
+                    else: notes.append(f"{j['label']}: ready to resume (resume_when passed); auto is off, resume by hand")
+            elif n_.get("_stale"):
+                j["state"] = "stale"; notes.append(f"{j['label']}: running but no log line for {n_['_log_age'] // 60} min")
+            else:
+                j["state"] = "running"
+            jobs.append(j)
+        for f_ in glob.glob(os.path.join(pdir, "*.json")) if pdir else []:
+            try: pr = json.load(open(f_))
+            except Exception: continue
+            if pr.get("notice_pid") not in live:
+                alive = []
+                for p_ in pr.get("pids", []):
+                    try: os.kill(int(p_), 0); alive.append(p_)
+                    except OSError: pass
+                if alive:
+                    jobs.append({"label": pr.get("reason", "")[:60], "host": "mac", "pid": pr.get("notice_pid"), "state": "paused (no notice)", "pids": alive})
+                elif apply:
+                    with open(os.path.join(pdir, "_orphans.jsonl"), "a") as f2: f2.write(json.dumps(pr) + "\n")
+                    os.remove(f_)
+        started = set()
+        _ord = self.job_order()
+        def _rk(f_):
+            try: k_ = self.job_key(json.load(open(f_))["notice"])
+            except Exception: return (1, f_)
+            return (0, _ord.index(k_)) if k_ in _ord else (1, f_)
+        for f_ in sorted(glob.glob(os.path.join(nd_, "_requeue", "*.json")), key=_rk) if nd_ else []:
+            try: q_ = json.load(open(f_)); n0 = q_["notice"]
+            except Exception: continue
+            host = n0.get("host", "mac")
+            j = {"label": n0.get("label", "job"), "host": host, "pid": n0.get("pid"), "log": n0.get("log", ""), "key": self.job_key(n0), "requeue_ok": True, "state": "cancelled, queued to start again",
+                 "reason": q_.get("reason", ""), "since": q_.get("since"), "resume_when": q_.get("resume_when", ""), "auto": True, "ready": True}
+            if j["resume_when"]:
+                try: j["ready"] = subprocess.run(["/bin/sh", "-c", j["resume_when"]], capture_output=True, timeout=15, env=env_).returncode == 0
+                except Exception: j["ready"] = None
+            if j["ready"]:
+                if hold: notes.append(f"{j['label']}: ready to start again, waiting for the network hold to end")
+                elif busy.get(host): notes.append(f"{j['label']}: ready to start again, waiting for {busy[host][0]} on {host}")
+                elif host in started: notes.append(f"{j['label']}: ready to start again, next pass (one start per machine per pass)")
+                elif apply:
+                    try:
+                        args = ["bash", n0["jobrun"], n0.get("label", "job"), "--host", host]
+                        for k_ in ("log", "gain", "origin"):
+                            if n0.get(k_): args += ["--" + k_, n0[k_]]
+                        args += (["--heavy"] if n0.get("heavy") else []) + ["--requeue-ok", "--"] + list(n0["argv"])
+                        out_ = open(n0["log"], "ab") if n0.get("log") else subprocess.DEVNULL
+                        subprocess.Popen(args, cwd=n0.get("cwd") or None, stdin=subprocess.DEVNULL, stdout=out_, stderr=subprocess.STDOUT, start_new_session=True,
+                                         env=dict(os.environ, PATH=n0.get("path") or env_["PATH"]))
+                        with open(os.path.join(nd_, "_requeue", "_started.jsonl"), "a") as f2:
+                            f2.write(json.dumps({"label": j["label"], "old_pid": n0.get("pid"), "started_again": now, "reason": j["reason"]}) + "\n")
+                        os.remove(f_); started.add(host); j["state"] = "started again now"
+                    except Exception as ex: notes.append(f"{j['label']}: start-again failed: {ex}")
+            jobs.append(j)
+        _ord = self.job_order()
+        for j in jobs:
+            j["rank"] = _ord.index(j["key"]) + 1 if j.get("key") in _ord else None
+        jobs.sort(key=lambda j: (j["rank"] is None, j["rank"] or 0))
+        # 2026-11-27: rate / done / ETA clock (log rolling window or speed-test seed), "frozen for heat" from the MRGPU job
+        # guard instead of stale, and offload hints (which other machine could take part of it now). Suggestions only.
+        try: self.meter.enrich(jobs)
+        except Exception as ex: notes.append(f"meter: {ex}")
+        for j in jobs:
+            if j.get("frozen") and j["state"].startswith("frozen"):
+                notes[:] = [x for x in notes if not x.startswith(j["label"] + ": running but no log line")]
+        return {"at": now, "jobs": jobs, "notes": notes, "net_hold": hold}
+
+    def job_recheck(self, pid=0):
+        """2026-11-27 (Dan: "stale have refresh button"): re-read one job (or every stale job, pid=0) now: notice, pid,
+        child processes, log age and last line, with no cache. A wrapped job (jobrun.sh) whose pid lives but has no child
+        process left has lost its work: the page then offers Mark finished, or Re-queue for --requeue-ok jobs. Nothing is
+        killed here."""
+        self._lanes = (0, None); self._st = (0, None); self.meter.forget()
+        kids = {}
+        for r_ in (x.split() for x in sh(["ps", "-axo", "pid=,ppid="]).splitlines()):
+            if len(r_) == 2: kids.setdefault(int(r_[1]), []).append(int(r_[0]))
+        def desc(p_):
+            out, todo = [], list(kids.get(p_, []))
+            while todo:
+                q_ = todo.pop(); out.append(q_); todo += kids.get(q_, [])
+            return out
+        live = {int(n_["pid"]): n_ for n_ in self.notices()}
+        jt = self.jobs_truth(apply=False); self._jobs_truth = jt
+        rows = {int(j["pid"]): j for j in jt["jobs"] if j.get("pid")}
+        pids = [pid] if pid else [p_ for p_, j in rows.items() if j.get("state") == "stale"]
+        res = []
+        for p_ in pids:
+            n_ = live.get(p_)
+            if n_ is None:
+                res.append({"pid": p_, "alive": False, "msg": "the process is gone; the board recorded it in _finished.jsonl and dropped the row"}); continue
+            ch = desc(p_); wrapped = bool(n_.get("argv"))
+            gone = wrapped and not ch
+            j = rows.get(p_, {})
+            age = n_.get("_log_age")
+            msg = ("work process gone (jobrun.sh wrapper alive, no child left)" if gone else
+                   f"alive, {len(ch)} child process(es), last log line {age // 60 if age is not None else '?'} min ago") + (f" · now: {n_.get('_last', '')[:100]}" if n_.get("_last") else "")
+            res.append({"pid": p_, "alive": True, "work_gone": gone, "children": len(ch), "log_age_s": age, "state": j.get("state"), "label": n_.get("label", "job"),
+                        "requeue_ok": bool(n_.get("requeue")), "msg": msg, "meter": j.get("meter"), "frozen": j.get("frozen", "")})
+        return {"ok": True, "rows": res, "checked": len(res)}
+
+    def job_finish(self, pid):
+        """Mark a job finished from the page: only when its work is gone (job_recheck said so, checked again here). Writes
+        the _finished.jsonl line and removes the notice. Never kills a process."""
+        r = self.job_recheck(pid)["rows"]
+        if not r or not r[0].get("alive"): return {"ok": True, "out": "already ended"}
+        if not r[0].get("work_gone"): return {"error": "its work is still running (" + r[0]["msg"][:120] + "); not marked finished"}
+        nd_ = self.c.get("recon_jobs", {}).get("notice_dir", ""); nf = os.path.join(nd_, f"{pid}.json")
+        try: n_ = json.load(open(nf))
+        except Exception as ex: return {"error": f"notice unreadable: {ex}"}
+        with open(os.path.join(nd_, "_finished.jsonl"), "a") as ff:
+            ff.write(json.dumps({"label": n_.get("label", "job"), "host": n_.get("host", "mac"), "origin": n_.get("origin", ""), "log": n_.get("log", ""),
+                                 "started": n_.get("started"), "ended": time.time(), "rc": None, "how": "marked finished from the board (work process gone)"}) + "\n")
+        os.remove(nf); self._jobs_truth = None; self._lanes = (0, None)
+        return {"ok": True, "out": "marked finished; the jobrun.sh wrapper (no child) was left alone"}
+
+    def reviews_served(self, list_only=False):
+        """2026-11-23 (Dan: "can REVIEWS.html refresh the left side to ensure it saves - is this better a served page"):
+        the Reviews page served by the board. The list is built on every load and every 20 s, so a saved sheet shows
+        without a rebuild by hand. Page links use /f/<absolute path> (review_file)."""
+        script = os.environ.get("REVIEW_HUB_SCRIPT") or os.path.expanduser("~/grokcode/scripts/review_hub.py")
+        try:
+            r_ = subprocess.run([sys.executable, script, "--served"] + (["--list"] if list_only else []), capture_output=True, text=True, timeout=90)
+            return r_.stdout if r_.returncode == 0 and r_.stdout else "<p>The Reviews page did not build.</p><pre>" + html.escape(r_.stderr[-600:]) + "</pre>"
+        except Exception as ex:
+            return "<p>The Reviews page did not build: " + html.escape(str(ex)) + "</p>"
+
+    def review_root(self):
+        if not getattr(self, "_review_root", None):
+            script = os.environ.get("REVIEW_HUB_SCRIPT") or os.path.expanduser("~/grokcode/scripts/review_hub.py")
+            try: self._review_root = os.path.realpath(subprocess.run([sys.executable, script, "--root"], capture_output=True, text=True, timeout=30).stdout.strip() or "/nonexistent") + "/"
+            except Exception: self._review_root = "/nonexistent/"
+        return self._review_root
+
+    def reviews_page(self):
+        """2026-11-23 (Dan: "can job board wrap the ... review pages in a single page"): build the one page that lists every
+        review page, fill-in sheet and red flag (REVIEW_HUB_SCRIPT, default ~/grokcode/scripts/review_hub.py) and open it in
+        the browser. The pages are local files with local media, so the board opens the file; it does not serve it."""
+        script = os.environ.get("REVIEW_HUB_SCRIPT") or os.path.expanduser("~/grokcode/scripts/review_hub.py")
+        try:
+            r_ = subprocess.run([sys.executable, script, "--open"], capture_output=True, text=True, timeout=90)
+            msg = (r_.stdout.strip().splitlines() or [r_.stderr.strip()[-300:] or "no output"])[-1]; ok = r_.returncode == 0
+        except Exception as ex:
+            msg, ok = str(ex), False
+        import html as _h
+        return ('<!doctype html><meta charset="utf-8"><title>Reviews</title><body style="font:16px/1.5 -apple-system,sans-serif;max-width:60ch;margin:40px auto">'
+                + ("<h2>The Reviews page is open in your browser.</h2><p>It is a new tab. The list is fresh: it counts the sheets that you saved.</p>" if ok
+                   else "<h2>The Reviews page did not build.</h2>") + f'<p style="color:#555">{_h.escape(msg)}</p><p><a href="/">Back to the job board</a></p>')
+
+    # ---------- job queue (2026-11-23, user request: "if job board shows stale or paused jobs, allow re-queue or prioritize or
+    # deprioritize like tdarr"): an order every announced job keeps (by its command, so a re-queued job keeps its place),
+    # and the buttons Resume / Pause / Re-queue / move. Re-queues waiting for a start go in this order; nothing here
+    # resumes or restarts a job without a click. ----------
+    def _order_path(self):
+        nd_ = self.c.get("recon_jobs", {}).get("notice_dir", "")
+        return os.path.join(nd_, "_order.json") if nd_ else ""
+    def job_order(self):
+        try: return json.load(open(self._order_path()))
+        except Exception: return []
+    @staticmethod
+    def job_key(n_):
+        return n_.get("match") or n_.get("cmd") or n_.get("label", "job")
+    def job_act(self, pid, act, force=False):
+        nd_ = self.c.get("recon_jobs", {}).get("notice_dir", "")
+        n_ = next((x for x in self.notices() if int(x["pid"]) == pid), None)
+        if n_ is None and act in ("up", "down", "top", "bottom"):
+            try: n_ = json.load(open(os.path.join(nd_, "_requeue", f"{pid}.json")))["notice"]
+            except Exception: n_ = None
+        if n_ is None:
+            return {"error": "that job is not on the board any more; reload"}
+        key = self.job_key(n_)
+        if act in ("up", "down", "top", "bottom"):
+            order = [k for k in self.job_order() if k != key]
+            keys = [self.job_key(x) for x in self.notices()]
+            for k in keys:                                  # jobs never ordered yet go after the ordered ones
+                if k not in order and k != key: order.append(k)
+            cur = ([k for k in self.job_order()] + keys).index(key) if key in self.job_order() + keys else len(order)
+            cur = min(cur, len(order))
+            i = {"top": 0, "bottom": len(order), "up": max(0, cur - 1), "down": min(len(order), cur + 1)}[act]
+            order.insert(i, key)
+            tmp = self._order_path() + ".tmp"; json.dump(order, open(tmp, "w"), indent=0); os.replace(tmp, self._order_path())
+            return {"ok": True, "rank": order.index(key) + 1}
+        jp = os.path.join(os.path.dirname(n_.get("jobrun") or ""), "jobpause.sh")
+        if not os.path.exists(jp):
+            return {"error": "jobpause.sh not found next to jobrun.sh"}
+        why = "from the job board " + time.strftime("%m/%d %H:%M")
+        args = {"resume": ["resume", str(pid)],
+                "pause": ["pause", str(pid), "--reason", "paused " + why],
+                "requeue": ["requeue", str(pid), "--reason", "re-queued " + why] + (["--force"] if force else [])}.get(act)
+        if not args:
+            return {"error": "unknown action"}
+        if act == "requeue" and not n_.get("requeue") and not force:
+            return {"error": "this job was not started as safe to restart (jobrun.sh --requeue-ok); confirm the forced re-queue", "need_force": True}
+        r = subprocess.run(["bash", jp] + args, capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, PATH="/usr/sbin:/sbin:/usr/bin:/bin:/opt/homebrew/bin:" + os.environ.get("PATH", "")))
+        self._jobs_truth = None
+        return {"ok": r.returncode == 0, "out": (r.stdout + r.stderr).strip()[-300:]} if r.returncode == 0 else {"error": (r.stderr or r.stdout).strip()[-300:] or f"exit {r.returncode}"}
+    def jobs_truth_loop(self):
+        while True:
+            try: self._jobs_truth = self.jobs_truth(apply=True)
+            except Exception as ex: self._jobs_truth = {"error": str(ex)}
+            time.sleep(120)
+
+    def notices(self):
+        """Live job notices: <[recon_jobs].notice_dir>/<pid>.json with a pid that is still running; a dead pid's notice is removed."""
+        out = []; nd_ = self.c.get("recon_jobs", {}).get("notice_dir", "")
+        # 2026-11-17: a job whose process (or a child) is stopped (network hold, manual pause) is paused, not running
+        kids, pstat = {}, {}
+        for r_ in (x.split() for x in sh(["ps", "-axo", "pid=,ppid=,stat="]).splitlines()):
+            if len(r_) == 3:
+                kids.setdefault(r_[1], []).append(r_[0]); pstat[r_[0]] = r_[2]
+        def stopped(pid):
+            todo, seen_ = [str(pid)], set()
+            while todo:
+                q_ = todo.pop()
+                if q_ in seen_: continue
+                seen_.add(q_)
+                if pstat.get(q_, "").startswith("T"): return True
+                todo += kids.get(q_, [])
+            return False
+        for nf in sorted(glob.glob(os.path.join(nd_, "*.json"))) if nd_ else []:
+            try:
+                n_ = json.load(open(nf)); os.kill(int(n_["pid"]), 0)
+            except ProcessLookupError:
+                # 2026-11-16 (Dan: "none in the last hour actually done? don't let finished jobs sit. 1 hour max"): keep one line
+                # per finished job in <notice_dir>/_finished.jsonl; the board shows the last hour, the file is the archive.
+                try:
+                    with open(os.path.join(nd_, "_finished.jsonl"), "a") as ff:
+                        ff.write(json.dumps({"label": n_.get("label", "job"), "host": n_.get("host", "mac"), "origin": n_.get("origin", ""),
+                                             "log": n_.get("log", ""), "started": os.path.getmtime(nf), "ended": time.time()}) + "\n")
+                except Exception: pass
+                try: os.remove(nf)
+                except OSError: pass
+                continue
+            except Exception:
+                continue
+            last = ""; tail_all = []
+            try:
+                if n_.get("log"):
+                    with open(n_["log"], "rb") as lf:
+                        lf.seek(max(0, os.path.getsize(n_["log"]) - 6000)); tail = lf.read().decode("utf-8", "replace").strip().splitlines()
+                    tail_all = [x for x in tail if "MallocStackLogging" not in x]
+                    last = tail_all[-1][:140] if tail_all else ""
+            except Exception: pass
+            n_["_last"] = self.redact(last) if self.redact else last
+            # 2026-11-15 (Dan: "each job on board show rate and progress bar"): progress = the last "N/M" in the job's log;
+            # rate = how fast N moved between the oldest and newest timestamped "N/M" lines in the log's tail.
+            n_["_pct"] = n_["_left_s"] = None; n_["_prog"] = ""
+            try:
+                pts = []
+                for ln in tail_all:
+                    m_ = re.search(r"(20\d\d-\d\d-\d\d \d\d:\d\d:\d\d).*?\b(\d{1,7})/(\d{1,7})\b", ln)
+                    if m_ and 0 < int(m_.group(3)) >= int(m_.group(2)):
+                        pts.append((time.mktime(time.strptime(m_.group(1), "%Y-%m-%d %H:%M:%S")), int(m_.group(2)), int(m_.group(3))))
+                # only this run's recent lines: same total as the newest line, and from the last 30 minutes
+                pts = [p for p in pts if p[2] == pts[-1][2] and time.time() - p[0] <= 1800][-8:] if pts else []
+                if pts:
+                    t1, d1, tot = pts[-1]; n_["_pct"] = int(100 * d1 / tot); n_["_prog"] = f"{d1}/{tot}"
+                    t0, d0, _ = pts[0]
+                    if t1 > t0 and d1 != d0:
+                        per_h = abs(d1 - d0) / (t1 - t0) * 3600
+                        left = (tot - d1) if d1 >= d0 else d1          # lists walked from the end count down
+                        n_["_left_s"] = int(left / per_h * 3600) if per_h else None
+                        n_["_prog"] += f" · {per_h:.0f}/h" + (f" · about {n_['_left_s'] / 3600:.1f} h left" if n_["_left_s"] else "")
+            except Exception: pass
+            # a job whose newest line is not a count (waiting, paused, an error) says so next to its progress
+            if n_["_prog"] and n_["_last"] and not re.search(r"\b\d{1,7}/\d{1,7}\b", n_["_last"]):
+                n_["_prog"] += " · now: " + re.sub(r"^20\d\d-\d\d-\d\d ", "", n_["_last"])[:80]; n_["_left_s"] = None
+            # 2026-11-27 (Dan: "no rate yet? ... better eta of jobs"): the job's own log format (eta_offload.Meter), with a
+            # rolling 30-60 min rate or a seeded speed-test rate; it replaces the generic N/M parse above for the jobs it knows
+            # (canary "40/40" is one batch, not the queue), and fills in when the generic parse found no rate
+            if True:
+                try:
+                    mt = self.meter.measure({"log": n_.get("log", ""), "key": self.job_key(n_), "host": n_.get("host", "mac"), "label": n_.get("label", "")}, load_seeds(), {})
+                except Exception: mt = None
+                if mt and (mt.get("rate") is not None or mt.get("note")) and (mt.get("kind") != "generic" or n_["_left_s"] is None):
+                    pr_ = (f"{mt['done']:g}/{mt['total']:g} · " if mt.get("total") and mt.get("done") is not None else "")
+                    pr_ += (f"{mt['rate']:g} {mt.get('unit', '/h')}" if mt.get("rate") else "no rate") + (f" ({mt['src']})" if mt.get("src") else "")
+                    if mt.get("eta_clock"): pr_ += f" · ETA {mt['eta_clock']} ({mt['eta_txt']})"
+                    if mt.get("note"): pr_ += " · " + mt["note"][:110]
+                    n_["_prog"] = pr_; n_["_pct"] = int(mt["pct"]) if mt.get("pct") is not None else n_["_pct"]; n_["_left_s"] = mt.get("eta_s")
+            n_["_stopped"] = stopped(n_["pid"])
+            # 2026-11-22 (CVE-0921): pause record (scripts/jobpause.sh) and log staleness, so "paused" carries why/since/when
+            n_["_pause"] = None
+            try: n_["_pause"] = json.load(open(os.path.join(nd_, "_paused", f"{n_['pid']}.json")))
+            except Exception: pass
+            try: n_["_log_age"] = int(time.time() - os.path.getmtime(n_["log"])) if n_.get("log") else None
+            except OSError: n_["_log_age"] = None
+            n_["_stale"] = bool(not n_["_stopped"] and n_["_log_age"] is not None and n_["_log_age"] > self.c.get("recon_jobs", {}).get("stale_log_s", 7200))
+            out.append(n_)
         return out
 
     @staticmethod
@@ -1155,14 +1887,55 @@ class Board:
         self._disks = (time.time(), out)
         return out
 
+    def extra_hosts(self):
+        """2026-11-27 (Dan: "can nuc and acer get the stats on job board"): small worker hosts beside the three-host grid.
+        One ssh per host (BusyBox-safe: loadavg, nproc, meminfo, hottest thermal zone, df /), in a background thread,
+        cached 60 s, so an offline host never slows the page. Config: extra_hosts = [["key", "ssh target", "label"], ...]."""
+        hs = self.c.get("extra_hosts") or []   # set in config (ssh targets stay out of the public code)
+        t, v = getattr(self, "_extra", (0, {}))
+        if time.time() - t >= 60 and not getattr(self, "_extra_busy", False):
+            self._extra_busy = True
+            def work():
+                out = {}
+                q = ("cat /proc/loadavg; nproc; awk '/^MemTotal|^MemAvailable/{print $2}' /proc/meminfo; "
+                     "echo T $(cat /sys/class/thermal/thermal_zone*/temp /sys/class/hwmon/hwmon*/temp1_input 2>/dev/null | sort -n | tail -1); "
+                     "df -kP / | tail -1")
+                def one(k, target, label):
+                    r = (sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, q], timeout=12) or "").splitlines()
+                    d = {"key": k, "label": label, "target": target, "reachable": len(r) >= 5, "at": time.strftime("%H:%M:%S")}
+                    try:
+                        d["load1"], d["cpus"] = float(r[0].split()[0]), int(r[1])
+                        d["mem_total_mib"], d["mem_avail_mib"] = int(r[2]) // 1024, int(r[3]) // 1024
+                        tv = r[4].split()[1:] if r[4].startswith("T") else []
+                        d["temp_c"] = round(int(tv[0]) / 1000) if tv and tv[0].isdigit() else None
+                        f = r[5].split(); d["disk_size"], d["disk_avail"] = int(f[1]) * 1024, int(f[3]) * 1024
+                    except (IndexError, ValueError):
+                        pass
+                    out[k] = d
+                th = [threading.Thread(target=one, args=tuple(h[:3]), daemon=True) for h in hs]
+                [x.start() for x in th]; [x.join(20) for x in th]
+                self._extra = (time.time(), out); self._extra_busy = False
+            threading.Thread(target=work, daemon=True).start()
+        return [v.get(h[0]) or {"key": h[0], "label": h[2], "target": h[1], "reachable": None} for h in hs]
+
     def storage(self):
         """Storage server link: the one 1 GbE link the GPU host and this computer share for file access. Cached like the GPU host."""
         t, v = getattr(self, "_storage", (0, {}))
         if time.time() - t < self.c["remote_cache_s"] or not self.c.get("storage_host"):
             return v
         out = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", self.c["storage_host"],
-                  "cat /proc/loadavg; nproc; awk 'NR>2{gsub(\":\",\" \"); print $1, $2, $10}' /proc/net/dev"], timeout=15).splitlines()
+                  "cat /proc/loadavg; nproc; awk 'NR>2{gsub(\":\",\" \"); print $1, $2, $10}' /proc/net/dev; "
+                  "awk '/^MemTotal|^MemAvailable/{print \"MEM\", $2}' /proc/meminfo; "
+                  "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | sed 's/^/GPU /'"], timeout=15).splitlines()
         v = {"reachable": bool(out)}
+        # 2026-11-17: memory and the storage host's own GPU, for the nine-cell grid (same one ssh call)
+        mem = [int(x.split()[1]) for x in out if x.startswith("MEM ") and x.split()[1].isdigit()]
+        gpu = [x[4:].replace(",", " ").split() for x in out if x.startswith("GPU ")]
+        out = [x for x in out if not x.startswith(("MEM ", "GPU "))]
+        if len(mem) == 2:
+            v["mem_total_mib"], v["mem_avail_mib"] = mem[0] // 1024, mem[1] // 1024
+        if gpu and len(gpu[0]) == 3 and all(x.isdigit() for x in gpu[0]):
+            v["gpu_util"], v["gpu_used_mib"], v["gpu_total_mib"] = (int(x) for x in gpu[0])
         try:
             v["load1"] = float(out[0].split()[0]); v["cpus"] = int(out[1])
             nics = [(int(b), int(c), a) for a, b, c in (x.split() for x in out[2:]) if re.match(r"(eth|bond|br)\d", a)]
@@ -1206,7 +1979,7 @@ class Board:
             if len(p_) >= 3 and "." in p_[0]:
                 try: netb[int(p_[0].rsplit(".", 1)[1])] = (int(p_[1] or 0), int(p_[2] or 0))
                 except ValueError: pass
-        mfree = sh(["sysctl", "-n", "kern.memorystatus_level"]).strip()
+        mfree = sh(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"]).strip()
         v = (pinfo, kids, netb, int(mfree) if mfree.isdigit() else None,
              round(min(100, sum(c for c, _ in pinfo.values()) / (os.cpu_count() or 1)), 1))
         self._snapc = (time.time(), v); return v
@@ -1290,7 +2063,7 @@ class Board:
             rr, tr = self._rate(f"job{p0}", rx_, tx_)
             return {"cpu": round(cpu_, 1), "mem_mb": mem_, "nprocs": len(t_), "rx_mbs": None if rr is None else round(rr / 1e6, 2),
                     "tx_mbs": None if tr is None else round(tr / 1e6, 2)}
-        mfree = sh(["sysctl", "-n", "kern.memorystatus_level"]).strip()
+        mfree = sh(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"]).strip()
         out["mac"]["mem_free_pct"] = int(mfree) if mfree.isdigit() else None
         out["mac"]["cpu_pct"] = round(min(100, sum(c for c, _, _ in rows) / (os.cpu_count() or 1)), 1)
         rows.sort(reverse=True)
@@ -1457,9 +2230,19 @@ class Board:
                             self._live = getattr(self, "_live", {}); self._live[a] = ("fw_run.py", dur, time.time() - el)
                         except Exception: pass
                     ext.append(x); break
+        # 2026-11-15 (Dan: "is there not context when a job is started to send a job notice to the board to stop all this
+        # reverse engineering?"): a job can announce itself. grokcode scripts/jobrun.sh writes <notice_dir>/<pid>.json
+        # {label, host, pid, log, gain, match, started}. A live pid is one row, named by the job itself; its script is
+        # never guessed at and never shown as unlabeled. A notice whose pid is gone is removed.
+        NOTICED = ["jobboard.py"]          # the board itself is not a job
+        for n_ in self.notices():
+            if n_.get("match"): NOTICED.append(n_["match"])
+            ext.append({"host": n_.get("host", "mac"), "job": n_.get("label", "job"), "cpu": None, "res": "", "elapsed_s": int(time.time() - float(n_.get("started", time.time()))),
+                        "detail": " · ".join(x for x in (n_["_prog"], n_["_last"] if not n_["_prog"] else "", f"from: {n_['origin'][:90]}" if n_.get("origin") else "") if x),
+                        "pct": n_["_pct"], "left_s": n_["_left_s"], "eta_basis": "rate from this job's own log" if n_["_left_s"] else "", "gain": n_.get("gain", "")})
         # 2026-11-07 (Dan): nothing running may stay invisible. Scripts using CPU that are not in [recon_jobs].jobs show as unlabeled.
         for c_, m_, a in rows:
-            if c_ < 3 or "grep" in a or a.startswith(("bash -c", "/bin/zsh", "sh -c")) or any(k in a for k, _ in JOBS): continue
+            if c_ < 3 or "grep" in a or a.startswith(("bash -c", "/bin/zsh", "sh -c")) or any(k in a for k, _ in JOBS) or any(k in a for k in NOTICED): continue
             sm = re.search(r"([\w.-]+\.(?:py|sh))\b", a)
             if sm and re.search(r"python|bash|\bsh\b", a.split()[0]):
                 ext.append({"host": "mac", "job": f"Unlabeled job: {sm.group(1)}", "cpu": c_, "res": "CPU", "elapsed_s": etim.get(a),
@@ -1742,12 +2525,160 @@ class Board:
             except Exception as e:   # never let an ingest problem take the board down
                 print("auto_ingest:", e, file=sys.stderr)
         return {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "dry_run": self.c["dry_run"], "gpu_now": self.gpu_now(), "progress_jobs": self.progress_jobs(), "remote": rem, "cleared": self.cleared_note,
-                "local": (loc := self.local_host()), "storage": (tw := self.storage()), "disks": self.disks(), "saturation": self.saturation(rem, loc, tw), "speed": round(sp, 3) if sp else None,
+                "local": (loc := self.local_host()), "storage": (tw := self.storage()), "extra_hosts": self.extra_hosts(), "disks": self.disks(), "saturation": self.saturation(rem, loc, tw), "speed": round(sp, 3) if sp else None,
                 "est_model": {"fixed_s": round(model[0]), "per_audio_min_s": round(model[1] * 60, 1), "n": model[2]} if model else None, "queues": qs, "hidden_empty_queues": getattr(self, "hidden_empty", []), "runners": runners,
-                "recent": recent, "mac_jobs": mac_jobs, "lanes": self.lanes(), "pipelines": self.pipelines(),
+                "recent": recent, "mac_jobs": self._hold_mark(mac_jobs), "net_hold": self.net_hold_status(), "lanes": self.lanes(), "lanes_idle": getattr(self, "_lanes_idle", []), "pipelines": self.pipelines(),
                 "archive": {"days": self.archive_days(), "windows": self._arch_windows}, "logs": self.logs(), "priority": self.priority,
                 "reports": [r.get("name", "") for r in self.c.get("reports", [])], "report_fresh": [self.freshness(k) for k in range(len(self.c.get("reports", [])))], "coverage": cov, "flag_label": self.c.get("flag_label", "flagged"),
-                "staged": self.staged(cov), "phones": self.phones()}
+                "staged": self.staged(cov), "phones": self.phones(), "last_done": self.last_done(), "fave": self.fave(),
+                "keepalive": {"name": self.c.get("keepalive", {}).get("name", "4-M.A.N."), "every_s": self.c.get("keepalive", {}).get("every_s", 0), "recent": [x for x in getattr(self, "_ka", []) if time.time() - x["ts"] < 1800], "assigned": self.assigned()},
+                "finished": [{"label": d_.get("label", "job"), "host": d_.get("host", "mac"), "ended": d_["ended"], "mins": max(1, int((d_["ended"] - d_.get("started", d_["ended"])) / 60)),
+                              "rc": d_.get("rc", 0), "last": d_.get("last", "")} for d_ in self.done_hour(86400)][:30],
+                "shuffle": [{"name": x["name"], "host": x.get("host", "mac")} for x in self.c.get("shuffle_steps", [])]}
+
+    def fave(self):
+        """2026-11-17 (Dan: "soft stats at way bottom with any stand out auctions ending soon based on need"): counts and the
+        compute picks that end within a day, from the favorites receiver named in [fave] url. Read-only, cached 5 min,
+        3 s limit; None when not configured or no answer."""
+        url = self.c.get("fave", {}).get("url")
+        if not url:
+            return None
+        t, v = getattr(self, "_fave", (0, None))
+        if time.time() - t < 300:
+            return v
+        v = None
+        try:
+            def get(path):
+                with urllib.request.urlopen(url + path, timeout=3) as r_:
+                    return json.loads(r_.read())
+            cn = get("/api/overview").get("counts", {})
+            keys = ("item_id", "url", "title", "current_price", "landed", "end_utc", "offload_score", "offload_profile", "gpu_score", "mem_score", "cpu_score", "storage_score")
+            soon = [{k: x.get(k) for k in keys} for x in get("/api/items?status=active&limit=400&sort=end&pick=compute").get("items", [])
+                    if 0 < (x.get("seconds_left") or 0) <= 86400]
+            v = {"counts": {k: cn.get(k) for k in ("active", "ending_24h", "ending_1h", "on_site_now")}, "soon": soon[:60], "at": time.strftime("%H:%M")}
+        except Exception:
+            v = None
+        self._fave = (time.time(), v)
+        return v
+
+    def status_cached(self):
+        """2026-11-17: one status build serves every open tab for 8 s (a build takes several seconds); a button press clears it."""
+        t, v = getattr(self, "_st", (0, None))
+        if v is None or time.time() - t > 8:
+            v = self.status(); self._st = (time.time(), v)
+        return v
+
+    def last_done(self):
+        """2026-11-15 (Dan: one look, "what just finished"): newest time-stamped line from the pipeline 'regex:' stage logs
+        and [onelook] done_logs = [[label, host, file, regex], ...]. Reads only the last 4 kB of each file."""
+        src = [[lab, host, sp[6:].rsplit(":", 1)[0], (sp[6:].rsplit(":", 1) + [""])[1]]
+               for pl in self.c.get("pipeline", []) for lab, host, sp, *_ in pl.get("stages", []) if sp.startswith("regex:")]
+        src += self.c.get("onelook", {}).get("done_logs", [])
+        best = None
+        for lab, host, path, rx in src:
+            try:
+                with open(path, "rb") as f:
+                    f.seek(0, 2); f.seek(max(0, f.tell() - 4000))
+                    tail = f.read().decode(errors="ignore").splitlines()
+            except OSError:
+                continue
+            for ln in reversed(tail):
+                m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)", ln)
+                if m and (not rx or re.search(rx, ln)):
+                    if not best or m.group(1) > best["at"]:
+                        line = m.group(2)[:80]
+                        best = {"at": m.group(1), "what": lab.split(" (")[0], "host": host, "line": self.redact(line) if self.redact else line}
+                    break
+        return best
+
+    NET_MODES = {"1h": ["hold", "1h"], "3h": ["hold", "3h"], "3am": ["hold", "3am"], "resume": ["resume"]}
+
+    def net_hold_status(self):
+        """2026-11-15 (Dan: "option button to stop network transfers ... pause those for an hour or 3 hours"): one status
+        line from [net_hold] script (status). Cached 15 s, 6 s limit."""
+        scr = self.c.get("net_hold", {}).get("script")
+        if not scr:
+            return None
+        t, v = getattr(self, "_nh", (0, None))
+        if v is None or time.time() - t > 15:
+            line = ((sh(["bash", scr, "status"], timeout=6) or "").strip().splitlines() or [""])[-1]
+            v = {"line": line or "no answer from the hold script", "hold": line.startswith("HOLD"), "running": "running" in line}
+            self._nh = (time.time(), v)
+        return v
+
+    def net_hold(self, mode):
+        scr = self.c.get("net_hold", {}).get("script")
+        if not scr or mode not in self.NET_MODES:
+            return {"error": "net_hold not configured or unknown mode"}
+        res = self._run(["bash", scr] + self.NET_MODES[mode])
+        self._nh = (0, None)
+        return {"done": "network transfers: " + " ".join(self.NET_MODES[mode]), "result": res}
+
+    def _hold_mark(self, jobs):
+        nh = self.net_hold_status()
+        if nh and nh["hold"]:
+            for j in jobs:
+                if any(m in j.get("label", "") for m in self.c.get("net_hold", {}).get("match", [])):
+                    j["stage"] = "paused (" + nh["line"].split(" · ")[0].replace("HOLD", "hold") + ")"; j["left_s"] = None
+        return jobs
+
+    def assigned(self):
+        """4-M.A.N. Assign (2026-11-18): what the idle dispatcher handed to an idle machine in the last 30 minutes, read from
+        its log ([keepalive] assign_log). Lines: '<date> <time> <host> <lane> pid <pid>: <label>'."""
+        p = self.c.get("keepalive", {}).get("assign_log", "")
+        out = []
+        try:
+            for l in open(p).read().splitlines()[-40:]:
+                parts = l.split(" ", 4)
+                if len(parts) < 5: continue
+                t = time.mktime(time.strptime(parts[0] + " " + parts[1], "%Y-%m-%d %H:%M:%S"))
+                if time.time() - t < 1800:
+                    out.append({"at": parts[1][:5], "host": parts[2], "lane": parts[3], "name": parts[4].split(": ", 1)[-1]})
+        except Exception:
+            pass
+        return out
+
+    def keepalive_loop(self):
+        """4-M.A.N. (Monitor · Assign · Nudge), the board's foreman (named by Dan 2026-11-18).
+        2026-11-17 (Dan: "keep alive for transcript feeder and embed watcher ... alert if stalled"): every [keepalive]
+        every_s seconds, run the [[shuffle_steps]] marked keepalive = true (their keepalive_check, else check, decides).
+        Starts only. What it started in the last 30 minutes is in status.keepalive and shows as a flag on the grid."""
+        every = self.c.get("keepalive", {}).get("every_s", 0)
+        while every and not self.c.get("dry_run"):
+            time.sleep(every)
+            try:
+                r = self.shuffle(keepalive=True)
+                for x in r.get("shuffle", []):
+                    if x["did"] == "started":
+                        self._ka = getattr(self, "_ka", []) + [{"host": x["host"], "name": x["step"], "ts": time.time(), "at": time.strftime("%H:%M")}]
+                        print(time.strftime("%F %T"), "4-M.A.N. started:", x["step"], flush=True)
+            except Exception as e:
+                print("keepalive:", e, file=sys.stderr)
+
+    def shuffle(self, keepalive=False):
+        """2026-11-15 (Dan: "button to shuffle the staging to ensure more machines can parallel process jobs"): run the
+        allowlisted [[shuffle_steps]] from the config. Each step: name, host, check (shell; exit 0 = this lane is idle and has
+        work), cmd (start command, detached). A step whose check fails is left alone. Starts only; never stops or deletes."""
+        steps = self.c.get("shuffle_steps", [])
+        if keepalive:
+            steps = [dict(x, check=x.get("keepalive_check", x["check"])) for x in steps if x.get("keepalive")]
+        elif not steps:
+            return {"error": "no shuffle_steps in the config"}
+        out = []
+        for st in steps:
+            try:
+                need = subprocess.run(["/bin/sh", "-c", st["check"]], stdin=subprocess.DEVNULL, capture_output=True, timeout=10).returncode == 0
+            except (subprocess.TimeoutExpired, OSError):
+                out.append({"step": st["name"], "host": st.get("host", "mac"), "did": "no change: the check did not answer in 10 s"}); continue
+            if not need:
+                out.append({"step": st["name"], "host": st.get("host", "mac"), "did": "no change: " + st.get("skip", "it runs already, or it has no work")})
+            elif self.c["dry_run"]:
+                out.append({"step": st["name"], "host": st.get("host", "mac"), "did": "dry run, would start", "would_run": st["cmd"]})
+            else:
+                subprocess.Popen(["/bin/sh", "-c", st["cmd"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                out.append({"step": st["name"], "host": st.get("host", "mac"), "did": "started"})
+        self._lanes = (0, None)
+        return {"shuffle": out}
 
     # ---------- controls ----------
     def _run(self, argv, detach=False):
@@ -1927,7 +2858,7 @@ class Board:
         else:
             inner = f"<pre style='white-space:pre-wrap'>{html.escape(body)}</pre>"
         return (f"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-                f"<title>{name}</title><style>{REPORT_CSS}</style></head><body>{self._report_layout(inner, name, p, i)}</body></html>"), "text/html; charset=utf-8"
+                f"<title>{name}</title><link rel='icon' href='data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCA2NCA2NCc+PHJlY3Qgd2lkdGg9JzY0JyBoZWlnaHQ9JzY0JyByeD0nMTQnIGZpbGw9JyMwYTBkMTQnLz48dGV4dCB4PSczMicgeT0nNDgnIHRleHQtYW5jaG9yPSdtaWRkbGUnIGZvbnQtc2l6ZT0nNTQnIGZvbnQtd2VpZ2h0PSdib2xkJyBmb250LXN0eWxlPSdpdGFsaWMnIGZvbnQtZmFtaWx5PSdHZW9yZ2lhLFRpbWVzIE5ldyBSb21hbixzZXJpZicgZmlsbD0nI2YwYjQyOSc+zrw8L3RleHQ+PC9zdmc+'><style>{REPORT_CSS}</style></head><body>{self._report_layout(inner, name, p, i)}</body></html>"), "text/html; charset=utf-8"
 
     def _report_layout(self, inner, name, path, i=None):
         """2026-10-02 (v0.5.9): each h2 section in a card, a contents bar, callouts for quotes, numbers aligned right,
@@ -1980,9 +2911,31 @@ blockquote{background:var(--call);border-left:4px solid var(--callb);margin:10px
 
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Job Board</title><style>
-:root{--bg:#fcfcfb;--fg:#1f1f1d;--muted:#6b6b66;--line:#e4e4df;--bar:#2a78d6;--warn:#c98500;--bad:#e34948;--card:#fff;--ok:#1e8e4e;--cell:#f4f4f1}
-@media (prefers-color-scheme:dark){:root{--bg:#1a1a19;--fg:#ececea;--muted:#a3a39d;--line:#33332f;--bar:#3987e5;--card:#22221f;--ok:#4cc27e;--cell:#2a2a27}}
+<title>Job Board</title><link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCA2NCA2NCc+PHJlY3Qgd2lkdGg9JzY0JyBoZWlnaHQ9JzY0JyByeD0nMTQnIGZpbGw9JyMwYTBkMTQnLz48dGV4dCB4PSczMicgeT0nNDgnIHRleHQtYW5jaG9yPSdtaWRkbGUnIGZvbnQtc2l6ZT0nNTQnIGZvbnQtd2VpZ2h0PSdib2xkJyBmb250LXN0eWxlPSdpdGFsaWMnIGZvbnQtZmFtaWx5PSdHZW9yZ2lhLFRpbWVzIE5ldyBSb21hbixzZXJpZicgZmlsbD0nI2YwYjQyOSc+zrw8L3RleHQ+PC9zdmc+"><style>
+/* 2026-11-19 default look = the GitHub Pages site (site/index.html :root) and the phone-pull screen: dark navy, cyan accent, gold μ */
+:root{--bg:#0a0d14;--bg-panel:#121722;--bg-panel-2:#181e2c;--fg:#e7eef8;--fg-dim:#8b97ad;--fg-dimmer:#5c6880;--accent:#6ee7ff;--accent-soft:#9bdfff;--accent-mu:#f0b429;
+--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+--muted:#8b97ad;--line:#273044;--bar:#6ee7ff;--warn:#f0b429;--bad:#ff5d5d;--card:#121722;--ok:#3ddc97;--cell:#181e2c}
+:root[data-theme="default"] body{background:radial-gradient(1200px 600px at 50% -12%,#10223a 0%,transparent 60%),var(--bg);background-attachment:fixed;-webkit-font-smoothing:antialiased}
+:root[data-theme="default"] h1{font-family:var(--mono);font-weight:700;letter-spacing:.02em;text-shadow:0 0 8px rgba(110,231,255,.35),0 0 24px rgba(240,180,41,.12)}
+:root[data-theme="default"] section,:root[data-theme="default"] details.more,:root[data-theme="default"] .lane,:root[data-theme="default"] .gl-col{border-radius:6px}
+:root[data-theme="default"] section>b:first-child,:root[data-theme="default"] details.more>summary>b{font-family:var(--mono);letter-spacing:.04em;color:var(--accent-soft)}
+:root[data-theme="default"] .cell .k,:root[data-theme="default"] .g9k{font-family:var(--mono);color:var(--fg-dimmer);letter-spacing:.12em}
+:root[data-theme="default"] th{color:var(--fg-dim);font-weight:600}
+:root[data-theme="default"] button{background:var(--bg-panel-2);border-color:var(--line);border-radius:3px}:root[data-theme="default"] button:hover{border-color:var(--accent);color:var(--accent)}
+:root[data-theme="default"] .lights{background:#05070b;border:1px solid var(--line);border-radius:6px}
+:root[data-theme="default"] ::selection{background:var(--accent);color:var(--bg)}
+/* μ cube logo mark, copied from phone_status.py (same look as site SVGs): sways slowly, quicker while any job is running (body.moving) */
+.brandmark{display:inline-flex;align-items:center;gap:10px;min-width:0}.brandmark svg{width:56px;height:56px;flex:none;overflow:visible}
+.brandmark .bmw{display:flex;flex-direction:column;min-width:0}.brandmark .tag{font:italic 11.5px/1.3 var(--sans);color:var(--fg-dimmer)}.brandmark .tag b{font-style:normal;font-weight:400;color:var(--accent-mu)}
+.cube{transform-box:fill-box;transform-origin:50% 60%;animation:sway 9s ease-in-out infinite}
+.cube .glow{animation:glowp 3.2s ease-in-out infinite}.cube .mu{animation:mug 3.2s ease-in-out infinite}
+body.moving .cube{animation-duration:3s}body.moving .cube .glow{animation-duration:1s}body.moving .cube .mu{animation-duration:1s}
+@keyframes sway{0%,100%{transform:rotate(-6deg) translateY(0)}50%{transform:rotate(6deg) translateY(-4px)}}
+@keyframes glowp{0%,100%{opacity:.15}50%{opacity:.6}}
+@keyframes mug{0%,100%{filter:drop-shadow(0 0 2px #6ee7ff66)}50%{filter:drop-shadow(0 0 9px #6ee7ffcc)}}
+@media (prefers-reduced-motion:reduce){.cube,.cube .glow,.cube .mu{animation:none}}
+@media (max-width:520px){.brandmark svg{width:44px;height:44px}body{padding:12px}}
 :root[data-theme="classic"]{--bg:#dddddd;--card:#eeeeee;--cell:#ffffff;--fg:#000;--muted:#333;--line:#000;--bar:#000080;--warn:#6b4e00;--bad:#aa0000;--ok:#006600}
 :root[data-theme="classic"] body{font-family:Geneva,Verdana,"DejaVu Sans",sans-serif}
 :root[data-theme="classic"] section,:root[data-theme="classic"] details.more,:root[data-theme="classic"] .lane{border:2px solid #000;border-radius:0;box-shadow:3px 3px 0 #000}
@@ -1997,7 +2950,24 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name=
 :root[data-theme="contrast"]{--bg:#000;--card:#000;--cell:#000;--fg:#fff;--muted:#e6e6e6;--line:#fff;--bar:#ffff00;--warn:#ffff00;--bad:#ff6666;--ok:#00ff00}
 :root[data-theme="contrast"] body{font-size:17px}:root[data-theme="contrast"] a{text-decoration:underline}
 :root[data-density="compact"] .usebars,:root[data-density="compact"] .detail{display:none}
-header.top{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;justify-content:space-between}.theme-pick{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+:root[data-theme="btop"]{--bg:#0b0e14;--card:#0b0e14;--cell:#11151c;--fg:#c5c8c6;--muted:#7a8490;--line:#3b4252;--bar:#5fafff;--warn:#e5c07b;--bad:#e06c75;--ok:#98c379}
+:root[data-theme="btop"] body{font-family:ui-monospace,Menlo,monospace;max-width:none}
+:root[data-theme="btop"] section,:root[data-theme="btop"] details.more,:root[data-theme="btop"] .lane,:root[data-theme="btop"] .cell,:root[data-theme="btop"] button,:root[data-theme="btop"] .pill,:root[data-theme="btop"] .lights{border-radius:0}
+:root[data-theme="btop"] #btop{display:block;white-space:pre;overflow-x:auto;background:var(--bg);font-size:13px;line-height:1.25;margin:8px 0;padding:0}
+:root[data-theme="btop"] #one6{display:none}:root[data-theme="btop"] h1::before{content:"jobtop ";color:var(--bar)}
+:root[data-theme="amber"]{--bg:#140c00;--card:#1a1000;--cell:#201400;--fg:#ffb000;--muted:#c98a00;--line:#5c3d00;--bar:#ffcc33;--warn:#ffe08a;--bad:#ff6a3d;--ok:#ffd24d}
+:root[data-theme="amber"] body{font-family:ui-monospace,Menlo,monospace;text-shadow:0 0 3px rgba(255,176,0,.45)}:root[data-theme="amber"] section,:root[data-theme="amber"] .lane,:root[data-theme="amber"] .cell,:root[data-theme="amber"] button,:root[data-theme="amber"] .pill,:root[data-theme="amber"] details.more{border-radius:0}
+:root[data-theme="paper"]{--bg:#fffdf6;--card:#fffdf6;--cell:#f6f1e3;--fg:#111;--muted:#444;--line:#111;--bar:#111;--warn:#7a5200;--bad:#a40000;--ok:#0b5d1e}
+:root[data-theme="paper"] body{font:16px/1.5 Georgia,"Times New Roman",serif;max-width:900px}:root[data-theme="paper"] section,:root[data-theme="paper"] .lane,:root[data-theme="paper"] details.more{border-width:0 0 1px 0;border-radius:0;padding-left:0;padding-right:0}:root[data-theme="paper"] .cell,:root[data-theme="paper"] button,:root[data-theme="paper"] .pill{border-radius:0}
+.lights{display:flex;flex-wrap:wrap;gap:5px 14px;align-items:center;background:#1b1b19;color:#d8d8d0;border-radius:8px;padding:8px 12px;margin:6px 0 0;font:12px ui-monospace,Menlo,monospace}
+.lt{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}.lt i{width:9px;height:9px;border-radius:50%;background:#2ecc71;box-shadow:0 0 6px #2ecc71;display:inline-block;flex:none}
+.lt.a i{background:#ffb020;box-shadow:0 0 6px #ffb020}.lt.r i{background:#ff4136;box-shadow:0 0 6px #ff4136}.lt.hd{color:#8f8f86}
+.lt.blink i{animation:ltb .9s steps(1) infinite}.lt.blink:nth-child(odd) i{animation-duration:.6s}@keyframes ltb{0%,60%{opacity:1}61%,100%{opacity:.2}}
+@media (prefers-reduced-motion:reduce){.lt.blink i{animation:none}}
+.one6{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px;margin-top:8px}.one6 .cell .v{white-space:normal;font-size:14px;overflow:visible}.one6 .cell .k{font-size:12px;font-weight:600}
+.onebtn{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin-top:8px}button:disabled{opacity:.5;cursor:not-allowed}
+#btop{display:none}#btop .g{color:var(--ok)}#btop .a{color:var(--warn)}#btop .r{color:var(--bad)}#btop .b{color:var(--bar)}#btop .m{color:var(--muted)}#btop .w{color:#fff;font-weight:bold}
+header.top{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between}.theme-pick{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
 .lanes{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-top:8px}
 .lane{border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--card);min-width:0}.lane h3{margin:0 0 8px;font-size:15px}
 .cells{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:6px}
@@ -2013,7 +2983,7 @@ details.more{background:var(--card);border:1px solid var(--line);border-radius:8
 .led.flick{animation:ledblink var(--d) steps(1) infinite}@keyframes ledblink{0%,55%{opacity:1}56%,100%{opacity:.18}}
 @media (prefers-reduced-motion:reduce){.led.flick{animation:none}}
 .pipe td{white-space:nowrap}.pipe td.lbl{white-space:normal}
-body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;margin:0;padding:16px;max-width:1200px}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;margin:0;padding:16px;max-width:1560px}
 h1{font-size:20px;margin:0 0 4px}.muted{color:var(--muted)}section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:12px 0}
 table{width:100%;max-width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:top;overflow-wrap:break-word;min-width:0}.ub{white-space:normal;min-width:0;max-width:100%}.ub>div>span:last-child{white-space:nowrap}.pill.clip{display:inline-block;white-space:normal;max-width:280px;vertical-align:top;border-radius:8px}.brk{word-break:break-all}
 .bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;min-width:60px;flex:0 0 80px}.bar>i{display:block;height:100%;background:var(--bar)}
@@ -2021,27 +2991,64 @@ button{font:inherit;padding:4px 10px;border-radius:6px;border:1px solid var(--li
 button:hover{border-color:var(--bar)}.pill{display:inline-block;padding:1px 8px;border-radius:10px;border:1px solid var(--line);white-space:nowrap}
 .paused{color:var(--warn)}.bad{color:var(--bad)}pre{white-space:pre-wrap;margin:4px 0 10px;font-size:12px}.stats{display:flex;gap:18px;flex-wrap:wrap}
 .stats div{min-width:150px}.ub{font-family:ui-monospace,Menlo,monospace;letter-spacing:-1px}.ubd{color:var(--bar)}.ubr{color:var(--line)}tr.flag td:first-child{box-shadow:inset 3px 0 0 var(--warn)}.flagpill{border-color:var(--warn);color:var(--warn)}.big{font-size:18px}details summary{cursor:pointer}.small{font-size:12px}a{color:var(--bar)}
+.g9{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.g9c{background:var(--cell);border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0;font-size:12.5px;line-height:1.35}
+.g9h{font-size:13px;margin:2px 0 6px}.g9k{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin:8px 0 3px;border-top:1px solid var(--line);padding-top:5px}.g9c>.g9k:first-child{border-top:0;margin-top:0;padding-top:0}
+.st{display:grid;grid-template-columns:44px minmax(40px,90px) 1fr;gap:6px;align-items:center;font:11.5px ui-monospace,Menlo,monospace;white-space:nowrap}.st .k{color:var(--muted);overflow:hidden;text-overflow:ellipsis}.st .v{overflow:hidden;text-overflow:ellipsis}.st .bar{min-width:0;width:100%}
+.dk .st{grid-template-columns:96px minmax(40px,90px) 1fr}
+.jb.warn>i{background:var(--warn)}.jb.bad>i{background:var(--bad)}.jb.ind>i{background:repeating-linear-gradient(135deg,var(--bar) 0 4px,transparent 4px 8px);opacity:.55}
+.v.warn{color:var(--warn)}.v.bad{color:var(--bad)}.ok{color:var(--ok)}
+.job{margin:0 0 7px}.jn{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.jr{display:flex;gap:8px;align-items:center}.jr .bar{flex:0 0 38%;min-width:50px}.je{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.jw{color:var(--muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lt2{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}.lt2 th{font-size:10.5px;color:var(--muted);text-align:left;font-weight:normal;padding:0 4px 2px 0;border:0}.lt2 td{padding:1px 4px 1px 0;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lt2 th:nth-child(1){width:62px}.lt2 th:nth-child(2){width:38px}.lt2 th:nth-child(3){width:66px}.lt2 .n{font-variant-numeric:tabular-nums}
+.fin{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fl{margin:1px 0}.fl.r{color:var(--bad);font-weight:600}.fl.a{color:var(--warn)}
+@media (max-width:820px){.g9{grid-template-columns:minmax(0,1fr)}}
+/* 2026-11-29 GPU now cards: navy panels, vendor colour stripe on the left, heat-scale bars, eighth-block sparkline */
+#gpus .gcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:8px;margin-top:6px}
+#gpus .gcard{background:var(--bg-panel-2,var(--cell));border:1px solid var(--line);border-left:5px solid var(--vc,#bfbfbf);border-radius:6px;padding:7px 9px;font-size:12.5px}
+#gpus .gcard.nvidia{--vc:#76b900}#gpus .gcard.amd{--vc:#ed1c24}#gpus .gcard.intel{--vc:#0071c5}#gpus .gcard.apple{--vc:#c7ccd4}
+#gpus .ghd{display:flex;justify-content:space-between;gap:8px;align-items:baseline}#gpus .ghd b{font-size:13px}
+#gpus .grow{display:grid;grid-template-columns:38px 1fr 92px;gap:6px;align-items:center;margin-top:4px;font-family:var(--mono,monospace)}
+#gpus .gbar{height:9px;background:var(--line);border-radius:5px;overflow:hidden}#gpus .gbar i{display:block;height:100%;border-radius:5px}
+#gpus .gspark{font-family:var(--mono,monospace);letter-spacing:-1px;color:var(--accent,#6ee7ff)}
+#gpus .gna{color:var(--fg-dimmer,#5c6880)}#gpus .gproc{color:var(--fg-dim,#8b97ad);font-size:11.5px;margin-top:4px}
+#gpus .ghost{font-size:11.5px;margin-left:6px}
 </style><script>(function(){var t="default",d="compact";try{t=localStorage.getItem("jb-theme")||t;d=localStorage.getItem("jb-density2")||d}catch(e){}var m=location.hash.match(/theme=(\\w+)/);if(m)t=m[1];
 var r=document.documentElement;r.setAttribute("data-theme",t);r.setAttribute("data-density",d);
 window.setTheme=function(v){r.setAttribute("data-theme",v);try{localStorage.setItem("jb-theme",v)}catch(e){}};
 window.setDensity=function(v){r.setAttribute("data-density",v);try{localStorage.setItem("jb-density2",v)}catch(e){}}})();</script></head><body>
-<header class="top"><h1>Job Board <span class="muted small" id="t"></span></h1>
-<div class="theme-pick small"><span class="muted">Look:</span> <button onclick="setTheme('default')">Default</button><button onclick="setTheme('classic')">Classic</button><button onclick="setTheme('contrast')">High contrast</button><button onclick="setTheme('retro')">Retro</button><button onclick="setTheme('terminal')">Terminal</button>
+<header class="top"><div class="brandmark"><svg viewBox="66 52 108 108" role="img" aria-label="μ M.A.N.A.G.E.R."><defs><filter id="jbcg" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="4"/></filter>
+<linearGradient id="jbgold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe29a"/><stop offset="1" stop-color="#f0b429"/></linearGradient></defs>
+<g class="cube"><g transform="translate(120 102)">
+<polygon class="glow" points="-40,-16 0,-34 40,-16 0,2" fill="none" stroke="#6ee7ff" stroke-width="8" filter="url(#jbcg)"/>
+<polygon points="-40,-16 0,-34 40,-16 0,2" fill="#1b2232" stroke="#2b3346" stroke-width="1.6"/>
+<polygon points="-40,-16 0,2 0,46 -40,28" fill="#0b0e14" stroke="#2b3346" stroke-width="1.6"/>
+<polygon points="40,-16 0,2 0,46 40,28" fill="#10141c" stroke="#2b3346" stroke-width="1.6"/>
+<path d="M-38,-15.2 L0,1.2 L38,-15.2" fill="none" stroke="#9bdfff" stroke-width=".8" opacity=".5"/>
+<text class="mu" x="-20" y="26" text-anchor="middle" font-size="34" font-style="italic" font-family="Georgia,'Times New Roman',serif" fill="url(#jbgold)">μ</text>
+<text x="20" y="26" text-anchor="middle" font-size="34" font-style="italic" font-family="Georgia,'Times New Roman',serif" fill="#6ee7ff" opacity=".22">μ</text>
+</g></g></svg><div class="bmw"><h1>Job Board <span class="muted small" id="t"></span></h1><div class="tag"><b>μ</b> M.A.N.A.G.E.R. · prepare for the care when we cannot be there</div></div></div>
+<div class="theme-pick small"><span class="muted">Look:</span> <button onclick="setTheme('default')">Default</button><button onclick="setTheme('classic')">Classic</button><button onclick="setTheme('contrast')">High contrast</button><button onclick="setTheme('retro')">Retro</button><button onclick="setTheme('terminal')">Terminal</button><button onclick="setTheme('btop')" title="Test look">btop (test)</button><button onclick="setTheme('amber')" title="Test look">Amber (test)</button><button onclick="setTheme('paper')" title="Test look">Paper (test)</button>
 <span class="muted">·</span> <button onclick="setDensity(document.documentElement.getAttribute('data-density')==='compact'?'detailed':'compact')">Compact / detailed</button></div></header>
+<section id="one" style="border-width:2px;margin-top:6px"><div class="g9" id="g9"><div class="muted small">Loading.</div></div><div class="g9" id="g9x" style="margin-top:8px"></div>
+<div class="onebtn" id="onebtn"></div><div class="onebtn" id="nethold"></div></section>
 <div id="pri"></div>
-<section id="sum" class="sum" style="border-width:2px"><b>1. At a glance</b> <span class="muted small">Loading.</span></section>
+<section id="jq"><b>Job queue</b> <span class="muted small">loading…</span></section>
+<section id="gpus"><b>GPU now</b> <span class="muted small">every GPU on every machine, any brand · loading…</span></section>
+<details class="more" id="all" ontoggle="try{localStorage.setItem('jb-all',this.open?'1':'0')}catch(e){}"><summary><b>Detail and controls</b> <span class="muted small">Still to do, pipeline progress, job rows, lane buttons, queues.</span></summary>
 <div id="phones" class="muted" style="font-size:11.5px;line-height:1.45;margin:-6px 4px 10px"></div>
 <section id="staged"><b>2a. Still to do</b> <span class="muted small">Loading.</span></section>
 <section id="pipes" hidden></section>
-<section><b>3. Jobs running now</b> <span class="muted small">Each job shows the machine that does the work. Use "Compact / detailed" to see CPU, memory and network.</span><table id="cur"></table><div class="muted small" style="margin-top:.5em">Other jobs found from running processes</div><table id="ext"></table></section>
+<section><b>3. Jobs running now</b> <span class="muted small">Each job shows the machine that does the work. Use "Compact / detailed" to see CPU, memory and network.</span><table id="cur"></table><div class="muted small" id="exth" style="margin-top:.5em;display:none">Jobs that announced themselves (what, which machine, where they came from), then anything else found running</div><table id="ext"></table></section>
 <section><b>4. Machines</b> <span class="muted small">What each machine does now.</span><div class="lanes" id="lanes"><div class="muted small">Loading.</div></div></section>
-<section><b>5. Queues</b> <span class="muted small" id="qnote">Click a row to see its purpose and expected gain.</span> <button class="small" onclick="QALL=!QALL;this.textContent=QALL?'Show last 5':'Show all';load()" id="qall">Show all</button><table id="q"></table><div id="arch" class="small" style="margin-top:.6em"></div></section>
+<section><b>5. Queues</b> <span class="muted small" id="qnote">Click a row to see its purpose and expected gain.</span> <button class="small" onclick="QALL=!QALL;this.textContent=QALL?'Show last 5':'Show all';load()" id="qall">Show all</button><table id="q"></table><div id="arch" class="small" style="margin-top:.6em"></div></section></details>
 <details class="more" id="more"><summary><b>6. More detail</b> <span class="muted small">Reports, Ollama, GPU gauges and pause, compute use, coverage, recently finished, runners, logs.</span></summary>
 <section><div id="rep"></div></section>
 <section id="oll" style="border-width:2px"><b>Ollama now</b> <span class="muted small">loading…</span></section><section id="gpu"></section><section id="comp"></section>
 <section id="cov"></section>
 <section><b>Recently finished</b><table id="fin"></table></section>
 <section><b>Runners</b><table id="r"></table></section><section><b>Recent log lines</b><div id="l"></div></section></details>
+<section id="fave" hidden></section>
 <script>
 let QALL=false,CALL=false;
 const TOKEN="__TOKEN__",REDACT=__REDACT__;
@@ -2091,7 +3098,125 @@ const row=x=>x.state?`<div class="gl-row"><div class="gl-name">${esc(x.name)}</d
  `<div class="gl-row"><div class="gl-name">${esc(x.name)}</div>${bar(x.pct)}<div class="small"><b>${x.count} of ${x.total}</b>${x.pct!=null?` · ${x.pct}%`:""}${x.pct>=100?' · <span class="ok">done</span>':x.eta?` · about ${secs(x.eta)} left`:x.ph===0?' · <span class="paused">none in the last hour</span>':""}${x.note?` · <span class="muted">${esc(x.note)}</span>`:""}</div></div>`;
 const col=h=>`<div class="gl-col"><h3>${hb(h)}</h3><div class="small muted">GPU now: ${(G[h]||[]).map(x=>esc(x.label)).join(" · ")||"nothing"}</div>${(by[h]||[]).map(row).join("")||'<div class="muted small">No jobs.</div>'}</div>`;
 e.innerHTML=`<b>1. At a glance</b><div class="big">${head}</div><div class="glance">${["mac","linux","unraid"].map(col).join("")}</div>`}
-function drawLanes(s){window.LAST_S=s;try{drawSum(s)}catch(err){console.log("sum",err)}try{drawStaged(s)}catch(err){console.log("staged",err)}const g=s.remote||{},L=s.local||{},T=s.storage||{},f=v=>v==null?"…":v;
+// 2026-11-15 (Dan: "one look - what's up, what's down, what's next, what just finished, how fast, how much total"; modem lights at the top)
+try{if(localStorage.getItem("jb-all")==="1")document.getElementById("all").open=true}catch(e){}
+function drawOne(s){try{drawGrid()}catch(e){console.log("grid",e)}drawBtns(s);drawNet(s)}
+function drawBtns(s){s=s||window.LAST_S||{};const G=window.GAME,e=document.getElementById("onebtn");if(!e)return;
+const sh=s.shuffle||[];
+e.innerHTML=(G===undefined?`<button disabled>Rocket League: pause jobs</button> <button disabled>Resume jobs</button> <span class="muted small">Game mode state loads.</span>`:G===null?`<button disabled>Rocket League: pause jobs</button> <button disabled>Resume jobs</button> <span class="muted small">Not available: no game_mode script in the config, or the GPU machine gives no answer.</span>`:
+`<button ${G.on?"disabled":""} onclick="gameAct('play')">🚀 Rocket League: pause jobs</button> <button ${G.on?"":"disabled"} onclick="gameAct('done')">▶ Resume jobs</button> <span class="pill small ${G.on?"paused":""}">${G.on?"Game mode ON. GPU jobs are paused.":"Game mode off. GPU jobs can run."}</span>`)+
+` <button ${sh.length?"":"disabled"} onclick="shuffleAct()" title="${esc(sh.map(x=>x.name).join(" | "))}">🔀 Shuffle staging</button>${sh.length?"":' <span class="muted small">No shuffle steps in the config.</span>'}`}
+function drawNet(s){const e=document.getElementById("nethold"),N=(s||{}).net_hold;if(!e)return;if(!N){e.innerHTML="";return}
+const b=(m,t)=>`<button onclick="netAct('${m}','${t}')">${t}</button>`;
+e.innerHTML=`<b>Network transfers:</b> <span class="pill small ${N.hold?"paused":""}" style="white-space:normal">${esc(N.line)}</span> ${b("1h","Pause 1 hour")} ${b("3h","Pause 3 hours")} ${b("3am","Hold until 3 am")} ${b("resume","Resume now")}`}
+function netAct(m,t){if(!confirm(t+"? This acts on the DR copy and the staged 2TB to Tower move. A pause stops them in place. Nothing is lost or deleted."))return;post("/api/net_hold",{mode:m})}
+function shuffleAct(){const sh=(window.LAST_S||{}).shuffle||[];if(!confirm("Start each lane that is idle and has work? It starts jobs only. It does not stop or delete anything.\\n\\n"+sh.map(x=>"- "+x.name).join("\\n")))return;post("/api/shuffle")}
+// 2026-11-17 (Dan: "too cluttered ... modem at top, three columns, nine cells, one look without scrolling; jobs generic,
+// with a bar and an ETA; flags on space and saturation"): one grid, M4RV | MRGPU | Tower, three rows:
+// now (modem, gauges, running jobs), left to do (with ETA) + finished, space + flags. Built from the three
+// answers the page already fetches (status, compute, ollama); no extra calls.
+const HK=["mac","linux","unraid"];
+function g9guess(t){t=String(t||"");let pct=null,left=null,m;
+if((m=t.match(/\\b(\\d{1,3})%\\s+[\\d.]+[kMG]B\\/s\\s+(\\d+):(\\d\\d):(\\d\\d)/))){pct=+m[1];left=m[2]*3600+m[3]*60+ +m[4]}
+else if((m=t.match(/\\b(\\d{1,7}) of (\\d{1,7})\\b/))||((m=t.match(/\\b(\\d{1,7})\\/(\\d{1,7})\\b(?!\\/)/))&&!(+m[1]<=12&&+m[2]<=31))){if(+m[2]>0&&+m[1]<=+m[2])pct=Math.round(100*m[1]/m[2])}
+else if((m=t.match(/\\b(\\d{1,3}(?:\\.\\d+)?) ?%/))&&+m[1]<=100&&!/GPU|CPU|RAM|free/i.test(t))pct=Math.round(+m[1]);
+return {pct,left}}
+function g9key(n){return String(n||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim().slice(0,32)}
+function g9jobs(s,c){const R={},J=[],seen={};((c||{}).recon_jobs||[]).forEach(j=>{R[j.host+"|"+g9key(j.job)]=j});
+const add=j=>{const k=j.host+"|"+g9key(j.name);if(seen[k])return;seen[k]=1;J.push(j)};
+const PS={};(s.pipelines||[]).forEach(p=>{if(!p.complete)(p.stages||[]).filter(x=>x.of_total&&x.count<p.total-p.failed).forEach(x=>{PS[x.host+"|"+(p.total-p.failed-x.count)]=x})});
+(s.lanes||[]).forEach(x=>{if(/RAM available/.test(x.now||""))return;const r=R[x.host+"|"+g9key(x.name)]||{},g=g9guess(x.now),ps=x.left?PS[x.host+"|"+x.left]:null;if(ps){ps.used=1;g.pct=g.pct??ps.pct;g.left=g.left??ps.eta_s??(ps.per_hour>0?Math.round(x.left/ps.per_hour*3600):null)}
+add({host:x.host,name:x.name,state:String(x.state||"").split(/[ (]/)[0],full:x.state,now:x.now,goal:r.gain||"",left:x.left,pct:x.pct??r.pct??g.pct,left_s:x.left_s??r.left_s??g.left,basis:r.eta_basis||(ps?"last-hour rate":g.left!=null?"from the job's own last line":""),age:x._age,actions:x.actions||[],el:r.elapsed_s})});
+(((s.remote||{}).current)||[]).forEach(x=>add({host:"linux",name:x.label,state:x.stale?"stalled":"working",full:x.stale?"stalled":"working",now:x.stage_name||"",pct:x.pct,left_s:x.est_total_s?Math.max(0,x.est_total_s-x.elapsed_s):null,basis:"past runs of this size",el:x.elapsed_s}));
+(s.mac_jobs||[]).forEach(j=>{const p=/^paused|PAUSED|no log updates/.test(j.stage||"");add({host:j.host||"mac",name:j.label,state:p?"paused":"working",full:p?"paused":"working",now:j.stage,pct:j.pct,left_s:j.left_s,basis:"average time per item in this run",el:j.elapsed_s})});
+let idle=0;((c||{}).recon_jobs||[]).forEach(j=>{if(j.cpu===0&&j.pct==null&&!j.detail){if(!seen[j.host+"|"+g9key(j.job)])idle++;return}
+add({host:j.host,name:j.job,state:"running",full:"running",now:j.detail||(j.mem_mib?`${(j.mem_mib/1024).toFixed(1)} GB GPU memory`:""),goal:j.gain||"",pct:j.pct,left_s:j.left_s,basis:j.eta_basis||"",el:j.elapsed_s})});
+(s.progress_jobs||[]).forEach(j=>add({host:j.host,name:j.name,state:j.pct>=100?"done":"working",full:"",now:`${j.count} of ${j.total}`+(j.per_hour?` · ${j.per_hour} per hour`:""),pct:j.pct,left_s:j.eta_s,basis:"last-hour rate",el:null}));
+(s.pipelines||[]).forEach(p=>{if(p.complete)return;(p.stages||[]).filter(x=>x.of_total&&!x.used&&x.count<p.total-p.failed).forEach(x=>{const lf=p.total-p.failed-x.count;
+add({host:x.host,name:(p.short||p.name)+": "+x.label.split(" (")[0].split(":")[0],state:x.per_hour>0?"working":"waiting",full:x.per_hour>0?"working":"no progress in the last hour",now:`${x.count} of ${p.total}`+(x.per_hour?` · ${x.per_hour} per hour`:""),pct:x.pct,left:lf,left_s:x.eta_s??(x.per_hour>0?Math.round(lf/x.per_hour*3600):null),basis:"last-hour rate",el:null})})});
+(s.queues||[]).filter(q=>q.todo).forEach(q=>{const lf=q.total-q.done-(q.too_long||0)-(q.problem||0),run=(s.runners||[]).some(r=>r.queue==q.queue);
+add({host:"linux",name:"Queue "+q.queue,state:run?"working":q.in_chain?"waiting":"idle",full:run?"working":q.in_chain?"waiting in chain":"idle, not started",now:`${q.done} of ${q.total}`,pct:Math.round(100*q.done/Math.max(1,q.total)),left:lf,left_s:null,el:null})});
+J.idle=idle;return J}
+function g9eta(j){if(j.left_s==null)return null;if(j.left_s>14*86400)return null;return j.left_s}
+function g9clock(sec){const d=new Date(Date.now()+sec*1000),t=d.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});return sec>20*3600?d.toLocaleDateString([], {weekday:"short"})+" "+t:t}
+function g9bar(p,cls){return `<div class="bar jb ${cls||""}"><i style="width:${p==null?100:Math.round(Math.max(2,Math.min(100,p)))}%"></i></div>`}
+function g9stat(k,p,v,tip,w,b){const c=p==null?"":p>=(b||93)?"bad":p>=(w||80)?"warn":"";return `<div class="st" title="${esc(tip||"")}"><span class="k">${k}</span>${g9bar(p==null?0:p,c)}<span class="v ${c}">${v}</span></div>`}
+function g9flags(s,c,J){const F={mac:[],linux:[],unraid:[]},g=s.remote||{},L=s.local||{},T=s.storage||{},M=(c||{}).mac||{},put=(h,lv,t)=>(F[h]||F.mac).push({lv,t});
+if(!g.reachable)put("linux","r","No answer from this machine");if(!T.reachable)put("unraid","r","No answer from this machine");
+(s.disks||[]).forEach(d=>{if(d.pct>=85)put(d.host,d.pct>=93?"r":"a",`${d.label} disk ${d.pct}% full, ${(d.avail/1e9).toFixed(0)} GB free`)});
+const mf=L.mem_free_pct??M.mem_free_pct;if(mf!=null&&mf<25)put("mac",mf<15?"r":"a",`Memory ${mf}% free`);
+if(g.reachable){if(g.gpu_total_mib&&g.gpu_used_mib>.9*g.gpu_total_mib)put("linux","a",`GPU memory ${(g.gpu_used_mib/1024).toFixed(1)} of ${(g.gpu_total_mib/1024).toFixed(0)} GB (out-of-memory risk)`);
+if(g.mem_total_mib&&g.mem_avail_mib<.1*g.mem_total_mib)put("linux","r","Memory under 10% free");if(g.gpu_temp>=83)put("linux","a",`GPU ${g.gpu_temp}°C`);if((g.cpu_pct||0)>90)put("linux","a",`CPU ${g.cpu_pct}%`)}
+if((L.cpu_pct||0)>90)put("mac","a",`CPU ${L.cpu_pct}%`);
+if(T.mem_avail_mib!=null&&T.mem_avail_mib<8192)put("unraid",T.mem_avail_mib<4096?"r":"a",`Memory ${(T.mem_avail_mib/1024).toFixed(1)} GB available (heavy jobs wait under 8)`);
+if(T.load1&&T.cpus&&T.load1>T.cpus)put("unraid","a",`Load ${T.load1} over ${T.cpus} threads`);
+[["linux",g],["mac",L],["unraid",T]].forEach(([h,x])=>["rx_mbs","tx_mbs"].forEach(k=>{if((x[k]||0)>95)put(h,"a",`Network ${x[k]} MB/s ${k=="rx_mbs"?"in":"out"}, near the 1 GbE limit`)}));
+J.forEach(j=>{if(/^(stalled|unreachable|error)/.test(j.state))put(j.host,"r",`${j.name.split(/[:(]/)[0].trim()}: ${j.full}`)});
+(s.finished||[]).filter(x=>x.rc).slice(0,2).forEach(x=>put(x.host,"r",`${String(x.label).split(/[:(]/)[0].trim()}: ended with an error (exit ${x.rc})`));
+const gp={mac:L.gpu_pct,linux:g.gpu_util,unraid:T.gpu_util};
+HK.forEach(h=>{const w=J.filter(j=>j.host===h&&/^(waiting|paused|yielding|low|idle)/.test(j.state)).length,a=J.filter(j=>j.host===h&&/^(working|running)/.test(j.state)).length;
+if((gp[h]||0)>=95&&a>=4)put(h,"a",`GPU full with ${a} jobs running (they share it, each goes slower)`);if(w>=4)put(h,"a",`${w} jobs wait on this machine`)});
+((s.keepalive||{}).recent||[]).forEach(x=>put(x.host,"a",`${(s.keepalive||{}).name||"4-M.A.N."} restarted at ${x.at}: ${String(x.name).split(" (")[0]}`));
+  ((s.keepalive||{}).assigned||[]).forEach(x=>put(x.host,"a",`${(s.keepalive||{}).name||"4-M.A.N."} assigned at ${x.at}: ${String(x.name).split(" (")[0]}`));
+if(s.net_hold&&s.net_hold.hold)put("mac","a","Network transfers on hold: "+String(s.net_hold.line).split(" · ")[0].replace(/^HOLD /,""));
+if(s.priority)put("linux","a","Priority queue "+s.priority.queue+" holds the other runners");
+if(c&&c.game&&c.game.on)put("linux","a","Game mode on: GPU jobs paused");
+((c||{}).hints||[]).forEach(t=>put(/Tower|Unraid/i.test(t)?"unraid":/MRGPU|GPU host|Linux/i.test(t)?"linux":"mac","a",t));
+return F}
+function g9job(j){const act=/^(working|running)/.test(j.state),eta=g9eta(j),p=j.pct,cls=/^(stalled|unreachable|error)/.test(j.state)?"bad":/^(paused|waiting|yielding|low|idle)/.test(j.state)?"warn":p==null?"ind":"";
+const right=[p!=null?`<b>${p}%</b>`:"",eta!=null?`~${secs(eta)} left · ${g9clock(eta)}`:(act?(j.el?`${secs(j.el)} so far, no rate yet`:"no rate yet"):esc(j.full||j.state))].filter(Boolean).join(" · ");
+const tip=[j.name,j.goal?"Goal: "+j.goal:"",j.now?"Now: "+j.now:"",eta!=null&&j.basis?"ETA basis: "+j.basis:"",j.left_s>14*86400?"No ETA shown: the rate in this run is too slow to trust.":""].filter(Boolean).join("\\n");
+return `<div class="job" title="${esc(tip)}"><div class="jn">${esc(j.name)}</div><div class="jr">${g9bar(p,cls)}<span class="je">${right}</span></div>${j.now?`<div class="jw">${esc(j.now)}</div>`:""}${(j.actions||[]).map(a=>`<button class="small" onclick="laneAct(${a.i},${a.k},${esc(JSON.stringify(a.confirm||""))})">${esc(a.label)}</button>`).join(" ")}</div>`}
+function g9more(a,n){return a.length>n?`<div class="jw" title="${esc(a.slice(n).map(j=>j.name).join("\\n"))}">+ ${a.length-n} more</div>`:""}
+function drawGrid(){const s=window.LAST_S,e=document.getElementById("g9");if(!s||!e)return;const c=window.COMP||{},g=s.remote||{},L=s.local||{},T=s.storage||{},M=c.mac||{},X=c.linux||{};
+const J=g9jobs(s,c),F=g9flags(s,c,J),up={mac:true,linux:!!g.reachable,unraid:!!T.reachable},gb=v=>(v/1024).toFixed(v>=10240?0:1);
+const mf=L.mem_free_pct??M.mem_free_pct,tcpu=T.cpus?Math.min(100,Math.round(100*T.load1/T.cpus)):null;
+const stats={mac:[g9stat("GPU",L.gpu_pct,`${L.gpu_pct??"?"}%`,"Apple GPU in use",101,101),g9stat("CPU",L.cpu_pct,`${L.cpu_pct??"?"}% · load ${L.load1}`,`${L.cpus} cores`,85,95),
+ g9stat("RAM",mf==null?null:100-mf,mf==null?"?":`${mf}% free`+(L.mem_total_gb?` of ${L.mem_total_gb} GB`:""),"Shared by CPU and GPU on this Mac"+(L.gpu_mem_gb?`; GPU holds ${L.gpu_mem_gb} GB`:""),75,85)],
+linux:g.reachable?[g9stat("GPU",g.gpu_util,`${g.gpu_util}% · ${g.gpu_temp}°C`,"",101,101),g9stat("VRAM",100*g.gpu_used_mib/g.gpu_total_mib,`${gb(g.gpu_used_mib)} of ${gb(g.gpu_total_mib)} GB`,"GPU memory",85,93),
+ g9stat("CPU",g.cpu_pct,`${g.cpu_pct??"?"}% · load ${g.load1}`,`${g.cpus} threads`,85,95),g9stat("RAM",100*(g.mem_total_mib-g.mem_avail_mib)/g.mem_total_mib,`${gb(g.mem_avail_mib)} of ${gb(g.mem_total_mib)} GB free`,"",80,90)]:[],
+unraid:T.reachable?[g9stat("CPU",tcpu,`load ${T.load1} of ${T.cpus}`,"Load over threads",85,100),
+ T.mem_total_mib?g9stat("RAM",100*(T.mem_total_mib-T.mem_avail_mib)/T.mem_total_mib,`${gb(T.mem_avail_mib)} of ${gb(T.mem_total_mib)} GB free`,"Heavy jobs wait under 8 GB available",80,90):"",
+ T.gpu_total_mib?g9stat("GPU",T.gpu_util,`${T.gpu_util}% · ${gb(T.gpu_used_mib)} of ${gb(T.gpu_total_mib)} GB`,"P2000",101,101):""]:[]};
+const net={mac:[L.rx_mbs,L.tx_mbs],linux:[g.rx_mbs,g.tx_mbs],unraid:[T.rx_mbs,T.tx_mbs]};
+const models=h=>{const o=(((window.OLL||{}).hosts)||[]).filter(x=>x.host===h&&x.models&&x.models.length).flatMap(x=>x.models.map(m=>`${m.name} ${m.vram_gb} GB`));return o.length?`<div class="jw" title="Models loaded in Ollama on this machine">Loaded: ${esc(o.join(", "))}</div>`:""};
+const row1=h=>{const A=J.filter(j=>j.host===h&&/^(working|running)/.test(j.state)).sort((a,b)=>(b.pct!=null)-(a.pct!=null)),bad=F[h].some(x=>x.lv==="r");
+const word=!up[h]?`<b class="bad">no answer</b>`:A.length?`<b class="ok">working</b> · ${A.length} job${A.length==1?"":"s"}`:`<span class="muted">up, no job runs</span>`;
+return `<div class="g9c">${up[h]?modem(h,net[h][0],net[h][1],"Network, MB/s"):modem(h,null,null,"not reachable")}<div class="g9h">${hb(h)} ${word}${bad?` <b class="bad">· check flags</b>`:""}</div>${stats[h].join("")}${models(h)}
+<div class="g9k">Running now</div>${A.slice(0,4).map(g9job).join("")||`<div class="jw">Nothing runs here now.</div>`}${g9more(A,4)}${h==="mac"&&J.idle?`<div class="jw">${J.idle} helper process${J.idle==1?"":"es"} idle between items</div>`:""}</div>`};
+const fin=h=>{const a=[];(s.finished||[]).filter(x=>x.host===h).forEach(x=>a.push([x.ended*1000,x.label,(x.mins?`after ${secs(x.mins*60)}`:"")+(x.last?" · "+x.last:""),x.rc]));
+J.filter(j=>j.host===h&&j.state==="done").forEach(j=>a.push([j.age>0?Date.now()-j.age*1000:0,j.name.split(" (")[0],j.now||""]));
+(s.pipelines||[]).forEach(p=>(p.stages||[]).filter(x=>x.host===h&&x.of_total&&x.count>=p.total-p.failed).forEach(x=>a.push([0,(p.short||p.name)+": "+x.label.split(" (")[0].split(":")[0],`all ${x.count} done`])));
+const ld=s.last_done;if(ld&&ld.host===h)a.push([Date.parse(ld.at.replace(" ","T")),ld.what+" (latest item)",ld.line]);
+const seen={};return a.sort((x,y)=>y[0]-x[0]).filter(x=>!seen[g9key(x[1])]&&(seen[g9key(x[1])]=1))};
+const when=t=>{if(!t)return"";const d=new Date(t),same=d.toDateString()===new Date().toDateString();return (same?"":d.toLocaleDateString([], {weekday:"short"})+" ")+d.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})};
+const row2=h=>{const W=J.filter(j=>j.host===h&&!/^(working|running|done)/.test(j.state)).sort((a,b)=>/^(stalled|unreachable|error)/.test(b.state)-/^(stalled|unreachable|error)/.test(a.state)),A=J.filter(j=>j.host===h&&/^(working|running)/.test(j.state)&&(j.left||g9eta(j)!=null)),D=fin(h);
+const tr=j=>{const e=g9eta(j),st=/^(stalled|unreachable|error)/.test(j.state)?"bad":/^(working|running)/.test(j.state)?"ok":/^quiet/.test(j.state)?"muted":"paused";
+return `<tr title="${esc(j.name+"\\n"+(j.full||"")+(j.now?"\\n"+j.now:""))}"><td class="${st}">${esc(j.state)}</td><td class="n">${j.left??"–"}</td><td class="n">${e!=null?"~"+secs(e):/^(working|running)/.test(j.state)?"no rate":"–"}</td><td class="nm">${esc(j.name.split(" (")[0])}</td></tr>`};
+const rows=[...W,...A];
+return `<div class="g9c"><div class="g9k">Left to do</div>${rows.length?`<table class="lt2"><tr><th>State</th><th>Left</th><th>ETA</th><th>Job</th></tr>${rows.slice(0,6).map(tr).join("")}</table>${g9more(rows,6)}`:`<div class="jw">Nothing waits here.</div>`}
+<div class="g9k">Finished</div>${D.slice(0,3).map(x=>`<div class="fin" title="${esc(x[1]+"\\n"+x[2])}">${x[3]?`<b class="bad">✗ exit ${x[3]}</b>`:`<span class="ok">✓</span>`} ${esc(x[1])} <span class="muted">${esc(when(x[0]))}</span></div>`).join("")||`<div class="jw">Nothing finished in the last day.</div>`}${g9more(D.map(x=>({name:x[1]})),3)}</div>`};
+const row3=h=>{const D=(s.disks||[]).filter(d=>d.host===h),f=F[h];
+return `<div class="g9c"><div class="g9k">Space</div><div class="dk">${D.map(d=>g9stat(esc(d.label),d.pct,`${(d.avail/1e9).toFixed(0)} GB free`,`${d.path} · ${(d.size/1e12).toFixed(2)} TB · ${d.pct}% full`,85,93)).join("")||`<div class="jw">No disk listed.</div>`}</div>
+<div class="g9k">Flags</div>${f.length?f.map(x=>`<div class="fl ${x.lv}">${x.lv==="r"?"■":"▲"} ${esc(x.t)}</div>`).join(""):`<div class="fin"><span class="ok">✓</span> No flags.</div>`}</div>`};
+e.innerHTML=HK.map(row1).join("")+HK.map(row2).join("")+HK.map(row3).join("");drawExtra(s,J);drawFave(s,F)}
+function drawExtra(s,J){const e=document.getElementById("g9x");if(!e)return;const H=s.extra_hosts||[];if(!H.length){e.innerHTML="";return}
+const gb=v=>(v/1024).toFixed(v>=10240?0:1);
+e.innerHTML=H.map(h=>{const A=J.filter(j=>j.host===h.key&&/^(working|running)/.test(j.state)),W=J.filter(j=>j.host===h.key&&!/^(working|running|done)/.test(j.state));
+const word=h.reachable==null?`<span class="muted">checking</span>`:!h.reachable?`<b class="bad">no answer</b> <span class="muted">(ssh ${esc(h.target)})</span>`:A.length?`<b class="ok">working</b> · ${A.length} job${A.length==1?"":"s"}`:`<span class="muted">up, no job runs</span>`;
+const st=h.reachable?[g9stat("CPU",h.cpus?Math.min(100,Math.round(100*h.load1/h.cpus)):null,`load ${h.load1} of ${h.cpus}`,"Load over threads",85,100),
+ h.mem_total_mib?g9stat("RAM",100*(h.mem_total_mib-h.mem_avail_mib)/h.mem_total_mib,`${gb(h.mem_avail_mib)} of ${gb(h.mem_total_mib)} GB free`,"",80,90):"",
+ h.temp_c!=null?g9stat("Temp",h.temp_c,`${h.temp_c}°C`,"Hottest sensor",80,90):"",
+ h.disk_size?g9stat("Disk /",Math.round(100*(h.disk_size-h.disk_avail)/h.disk_size),`${(h.disk_avail/1e9).toFixed(0)} GB free`,"Root filesystem",85,93):""].join(""):"";
+return `<div class="g9c"><div class="g9h"><span class="pill small">🧰 ${esc(h.label)}</span> ${word}${h.at?` <span class="muted small">${esc(h.at)}</span>`:""}</div>${st}
+<div class="g9k">Running now</div>${A.slice(0,4).map(g9job).join("")||`<div class="jw">Nothing runs here now.</div>`}${W.length?`<div class="g9k">Waiting / paused</div>`+W.slice(0,3).map(g9job).join(""):""}</div>`}).join("")}
+function drawFave(s,F){const e=document.getElementById("fave");if(!e)return;const V=s.fave;if(!V){e.hidden=true;return}e.hidden=false;
+const all=[].concat(...HK.map(h=>(F||{})[h]||[])).map(x=>x.t).join(" "),need=/disk|Space/i.test(all)?["storage_score","storage"]:/Memory/i.test(all)?["mem_score","memory"]:/GPU/i.test(all)?["gpu_score","GPU"]:["offload_score","compute"];
+const C=V.counts||{},n=v=>v==null?"?":Number(v).toLocaleString(),now=Date.now();
+const it=(V.soon||[]).map(x=>({...x,left:(Date.parse(x.end_utc)-now)/1000,sc:x[need[0]]||0})).filter(x=>x.left>0&&x.left<=86400&&(x.sc>0||x.offload_score>0)).sort((a,b)=>(b.sc-a.sc)||(b.offload_score||0)-(a.offload_score||0)||a.left-b.left).slice(0,4);
+e.innerHTML=`<b>F.A.V. S.A.V.</b> <span class="muted small">${n(C.active)} active · ${n(C.ending_24h)} end in 24 hours · ${n(C.ending_1h)} end in 1 hour · ${n(C.on_site_now)} on the site list · read ${esc(V.at||"")}</span>
+<div class="small" style="margin-top:4px"><b>Ending soon, by ${need[1]} need:</b> ${it.length?it.map(x=>`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(String(x.title).slice(0,58))}</a> <span class="muted">$${Number(x.current_price||0).toFixed(2)}${x.landed?`, $${Number(x.landed).toFixed(2)} landed`:""} · ${secs(x.left)} · score ${x.sc||x.offload_score}</span>`).join(" &nbsp;|&nbsp; "):`<span class="muted">no scored compute part ends in the next 24 hours</span>`}</div>`}
+function drawLanes(s){window.LAST_S=s;try{drawOne(s)}catch(err){console.log("one",err)}try{drawSum(s)}catch(err){console.log("sum",err)}try{drawStaged(s)}catch(err){console.log("staged",err)}const g=s.remote||{},L=s.local||{},T=s.storage||{},f=v=>v==null?"…":v;
 const C={mac:[cell("Apple GPU",`${f(L.gpu_pct)}%`,L.gpu_pct,"Metal: mlx-whisper lane, quick triage"),cell("CPU",`${f(L.cpu_pct)}%`,L.cpu_pct),cell("Load",`${f(L.load1)} / ${f(L.cpus)}`,L.cpus?100*L.load1/L.cpus:null)],
  linux:g.reachable?[cell("GPU",`${g.gpu_util}%`,g.gpu_util),cell("VRAM",`${(g.gpu_used_mib/1024).toFixed(1)} / ${(g.gpu_total_mib/1024).toFixed(0)} GB`,100*g.gpu_used_mib/g.gpu_total_mib),cell("CPU",`${f(g.cpu_pct)}%`,g.cpu_pct),cell("RAM",`${((g.mem_total_mib-g.mem_avail_mib)/1024).toFixed(0)} / ${(g.mem_total_mib/1024).toFixed(0)} GB`,100*(g.mem_total_mib-g.mem_avail_mib)/g.mem_total_mib),cell("Temp",`${f(g.gpu_temp)}°C`,null)]:[cell("State","not reachable",null)],
  unraid:T.reachable?[cell("Load",`${f(T.load1)} / ${f(T.cpus)}`,T.cpus?100*T.load1/T.cpus:null)]:[cell("State","not reachable",null)]};
@@ -2104,10 +3229,10 @@ document.getElementById("lanes").innerHTML=["mac","linux","unraid"].map(h=>{cons
 const P=s.pipelines||[],pe=document.getElementById("pipes");pe.hidden=!P.length;
 pe.innerHTML=P.map(p=>p.complete?`<b>2. Progress: ${esc(p.name)}</b><div class="small"><span class="pill small s-done">✓ done</span> All ${p.total-p.failed} of ${p.total} through every step (${p.stages.filter(x=>x.of_total).map(x=>esc(x.label.split(" (")[0])).join(", ")}).${p.failed?` <span class="muted">${p.failed} ${esc(p.failed_note)}.</span>`:""}</div>`:`<b>2. Progress: ${esc(p.name)}</b> <span class="muted small">${p.total!=null?p.total+" in queue":""}${p.note?" · "+esc(p.note):""}</span><table class="pipe">${p.stages.map(x=>`<tr><td>${hb(x.host)}</td><td class="lbl">${esc(x.label)}</td><td><b>${x.count??"?"}</b>${x.of_total?` / ${p.total}`:""}</td><td>${x.pct!=null?ubar(x.pct,20)+` ${x.pct}%`:""}</td><td class="small">${x.per_hour!=null?`${x.per_hour} in the last hour`:""}</td><td class="small muted">${x.eta_s?`~${secs(x.eta_s)} left at this rate`:x.of_total&&x.per_hour===0?'<span class="paused">none in the last hour</span>':""}</td></tr>`).join("")}</table>`).join("<div style='height:8px'></div>");
 const A=s.archive||{windows:[]};document.getElementById("qnote").textContent=`Click a row to see its purpose and expected gain. ${QALL?"All queues":"Latest 5"} of ${s.queues.length}.`;
-document.getElementById("arch").innerHTML=A.windows.length?`<span class="muted">Older queues (archive):</span> `+A.windows.slice(-3).map(w=>`<a href="/archive?from=${w.from}">${w.from} to ${w.to}</a> <span class="muted">(${w.n})</span>`).join(" · "):"";}
+document.getElementById("arch").innerHTML=A.windows.length?`<span class="muted">Older queues (archive):</span> `+A.windows.slice(-3).map(w=>`<a href="/archive?from=${w.from}">${w.from} to ${w.to}</a> <span class="muted">(${w.n})</span>`).join(" · "):"";{const I=s.lanes_idle||[];if(I.length)document.getElementById("arch").innerHTML+=`<div class="muted small" style="margin-top:4px">Finished over 1 hour ago, cleared from the lanes (${I.length}): ${I.map(x=>esc(x.name.split(/[:(]/)[0].trim())).join(" · ")}</div>`}}
 async function laneAct(i,k,msg){if(msg&&!confirm(msg))return;post("/api/lane_action",{i,k})}
 function drawStaged(s){const e=document.getElementById("staged");if(!e)return;const S=s.staged||[],open=S.filter(x=>x.state!=="done");
-e.innerHTML=`<b>2a. Still to do</b> <span class="muted small">${open.length} open · ${S.length-open.length} done · <a href="/pape">P.A.P.E. scans →</a></span><table class="small">${S.map(x=>`<tr><td><span class="pill small s-${x.state==="done"?"done":"waiting"}">${x.state==="done"?"✓ done":esc(x.who)}</span></td><td><b>${esc(x.name)}</b>${x.now?`<div class="muted">${esc(x.now)}</div>`:""}</td><td class="muted">${esc(x.why)}</td></tr>`).join("")}</table>`;
+e.innerHTML=`<b>2a. Still to do</b> <span class="muted small">${open.length} open · ${S.length-open.length} done · <a href="/reviews">Reviews and red flags →</a> · <a href="/pape">P.A.P.E. scans →</a> · <a href="/temps">Temps vs. big jobs →</a></span><table class="small">${S.map(x=>`<tr><td><span class="pill small s-${x.state==="done"?"done":"waiting"}">${x.state==="done"?"✓ done":esc(x.who)}</span></td><td>${x.url?`<a href="${esc(x.url)}" target="_blank"><b>👀 ${esc(x.name)}</b></a>`:`<b>${esc(x.name)}</b>`}${x.now?`<div class="muted">${esc(x.now)}</div>`:""}</td><td class="muted">${esc(x.why)}</td></tr>`).join("")}</table>`;
 const P=s.phones||[],f=n=>Number(n||0).toLocaleString(),ps=document.getElementById("phones");
 if(ps)ps.innerHTML=P.length?`<b>Saved from phones</b> (all pulls, counts only): `+P.map(p=>`${esc(p.name)} <span title="${esc(p.serial)}">·${esc(p.serial.slice(-4))}</span>: ${f(p.pulls)} pulls, last ${esc(p.last)} · ${f(p.texts)} texts · ${f(p.mms)} picture msgs · ${f(p.calls)} calls · ${f(p.pictures)} pictures · ${f(p.videos)} videos · ${f(p.recordings)} recordings${p.tasks?` · ${f(p.tasks)} task files`:""} · ${f(p.files)} files`).join("<br>"):"Phone totals: counting…"}
 async function load(){const s=await (await fetch("/api/status")).json();try{drawLanes(s)}catch(e){console.log("lanes",e)}
@@ -2121,12 +3246,12 @@ document.getElementById("gpu").innerHTML=g.reachable?`<div class="stats">
 <div><div class="muted small">GPU host CPU</div><div class="big">${g.cpu_pct??"?"}% · load ${g.load1} / ${g.cpus}</div>${bar(g.cpu_pct)}</div>
 <div><div class="muted small">GPU host memory</div><div class="big">${((g.mem_total_mib-g.mem_avail_mib)/1024).toFixed(1)} / ${(g.mem_total_mib/1024).toFixed(0)} GiB</div>${bar(100*(g.mem_total_mib-g.mem_avail_mib)/g.mem_total_mib)}</div>
 <div><div class="muted small">GPU host network</div><div class="big">${g.rx_mbs??"…"} ↓ · ${g.tx_mbs??"…"} ↑ MB/s</div>${bar(100*Math.max(g.rx_mbs||0,g.tx_mbs||0)/117)}</div>
-<div><div class="muted small">${hb('mac')} cutting + quick triage</div><div class="big">GPU ${L.gpu_pct??"?"}% · CPU ${L.cpu_pct}%</div>${bar(L.gpu_pct)}${bar(L.cpu_pct)}<div class="small muted">Apple GPU (Metal) runs quick triage · GPU memory ${L.gpu_mem_gb??"?"} GB · load ${L.load1} / ${L.cpus}</div><div class="small muted">${L.rx_mbs??"…"} ↓ · ${L.tx_mbs??"…"} ↑ MB/s · ${L.triage_10min} triaged in 10 min</div>${(()=>{const u=L.gpu_users||{};const m=(u.models||[]).map(x=>`${esc(x.name)} (${x.vram_gb} GB)`).join(", ");const p=(u.procs||[]).map(x=>`${esc(x.label)} · CPU ${x.cpu_pct}%`).join("<br>");return (m||p)?`<div class="small" style="margin-top:4px"><b>Using the Mac GPU now:</b>${m?`<br>Models loaded: ${m}`:""}${p?`<br>${p}`:""}</div>`:`<div class="small muted">Mac GPU: no known GPU job running</div>`})()}</div>
+<div><div class="muted small">${hb('mac')} cutting + quick triage</div><div class="big">GPU ${L.gpu_pct??"?"}% · CPU ${L.cpu_pct}%</div>${bar(L.gpu_pct)}${bar(L.cpu_pct)}<div class="small muted">Apple GPU (Metal) runs quick triage · GPU memory ${L.gpu_mem_gb??"?"} GB · load ${L.load1} / ${L.cpus}</div><div class="small muted">${L.rx_mbs??"…"} ↓ · ${L.tx_mbs??"…"} ↑ MB/s · ${L.triage_10min} triaged in 10 min</div>${(()=>{const u=L.gpu_users||{};const m=(u.models||[]).map(x=>`${esc(x.name)} (${x.vram_gb} GB)`).join(", ");const p=(u.procs||[]).map(x=>`${esc(x.label)} · CPU ${x.cpu_pct}%`).join("<br>");const j=(u.jobs||[]).map(x=>esc(x)).join("<br>");return (m||p||j)?`<div class="small" style="margin-top:4px"><b>Using the Mac GPU now:</b>${j?`<br><b>Jobs on the Mac:</b><br>${j}`:((L.gpu_pct||0)>=50?`<br><span style="color:#c60">No announced Mac job: the processes below explain the load</span>`:"")}${m?`<br>Models loaded: ${m}`:""}${p?`<br>${p}`:""}</div>`:`<div class="small muted">Mac GPU: no known GPU job running</div>`})()}</div>
 <div><div class="muted small">${hb('unraid')} ${esc(s.storage.nic||"NIC")} (shared 1 GbE)</div><div class="big">${s.storage.reachable?`${s.storage.rx_mbs??"…"} ↓ · ${s.storage.tx_mbs??"…"} ↑ MB/s`:"not reachable"}</div>${bar(100*Math.max(s.storage.rx_mbs||0,s.storage.tx_mbs||0)/117)}<div class="small muted">load ${s.storage.load1??"?"} / ${s.storage.cpus??"?"}</div></div>
 <div><div class="muted small">State</div><div class="big"><span class="pill ${g.paused?"paused":""}">${g.paused?"PAUSED":"running"}</span> ${g.workers} item${g.workers==1?"":"s"} processing${(g.resident_workers||[]).length?` · ${g.resident_workers.length} resident worker${g.resident_workers.length==1?"":"s"} (models loaded)${(g.spool_queued||[]).length?` · ${g.spool_queued.length} waiting`:""}`:""}</div>
 <button onclick="post('/api/pause')">Pause all</button> <button onclick="post('/api/resume')">Resume all</button></div></div>
 ${(s.saturation||[]).length?`<div class="bad small"><b>Saturation:</b> ${s.saturation.map(esc).join(" · ")}</div>`:`<div class="small muted">No host near a limit (GPU memory, RAM, CPU, 1 GbE links).</div>`}${s.cleared?`<div class="small">${esc(s.cleared)}</div>`:""}<div class="muted small">Speed: ${s.speed?`${(1/s.speed).toFixed(1)}× real time (median of recent items)`:"not enough history yet"}${s.est_model?(s.est_model.per_audio_min_s?` · estimate per item: ${s.est_model.fixed_s}s fixed + ${s.est_model.per_audio_min_s}s per audio minute (fit on ${s.est_model.n} recent items)`:` · estimate per item: average ${s.est_model.fixed_s}s (last ${s.est_model.n} items)`):""}</div>`:`<b class="bad">GPU host not reachable over ssh</b>`;
-CUR=(g.current||[]);MAC=(s.mac_jobs||[]);GH=g.reachable?g:null;MACN=(L||{}).cpus||10;T0=Date.now();drawCur();const cur=[];if(0)document.getElementById("cur").innerHTML=cur.length?"<tr><th>Item</th><th>Queue</th><th>Audio</th><th>Running</th><th>Est. progress</th></tr>"+cur.map(c=>`<tr><td>${esc(c.label)}</td><td>${esc(c.queue)}</td><td>${mins(c.audio_s)}</td><td>${mins(c.elapsed_s)}</td><td>${c.stale?'<span class="pill paused">stale leftover (not running)</span>':c.pct!=null?bar(c.pct)+`<span class="small muted">${c.pct}% of ~${mins(c.est_total_s)}</span>`:'<span class="muted small">estimating…</span>'}</td></tr>`).join(""):"<tr><td class=muted>nothing staged on the GPU right now</td></tr>";
+CUR=(g.current||[]);MAC=(s.mac_jobs||[]);GH=g.reachable?g:null;MACN=(L||{}).cpus||10;T0=Date.now();drawCur();document.body.classList.toggle("moving",CUR.some(c=>!c.stale&&c.stage>0)||MAC.length>0);const cur=[];if(0)document.getElementById("cur").innerHTML=cur.length?"<tr><th>Item</th><th>Queue</th><th>Audio</th><th>Running</th><th>Est. progress</th></tr>"+cur.map(c=>`<tr><td>${esc(c.label)}</td><td>${esc(c.queue)}</td><td>${mins(c.audio_s)}</td><td>${mins(c.elapsed_s)}</td><td>${c.stale?'<span class="pill paused">stale leftover (not running)</span>':c.pct!=null?bar(c.pct)+`<span class="small muted">${c.pct}% of ~${mins(c.est_total_s)}</span>`:'<span class="muted small">estimating…</span>'}</td></tr>`).join(""):"<tr><td class=muted>nothing staged on the GPU right now</td></tr>";
 document.getElementById("q").innerHTML="<tr><th>Queue</th><th>Done</th><th></th><th>Created</th><th>Last finished</th><th></th></tr>"+(QALL?s.queues:s.queues.slice(0,5)).map(q=>{const p=q.total?Math.round(100*q.done/q.total):0;const run=s.runners.some(r=>r.queue==q.queue);
 const rs=s.runners.filter(r=>r.queue==q.queue),left=q.total-q.done-(q.too_long||0)-(q.problem||0),qn=esc(q.queue);
 const ctl=r=>`<button onclick="event.stopPropagation();post('/api/${r.paused?"release":"hold"}',{pid:${r.pid}})">${r.paused?"Resume":"Pause"}</button> <button onclick="event.stopPropagation();if(confirm('Stop ${qn} runner ${r.pid}? The item already on the GPU finishes.'))post('/api/stop',{pid:${r.pid}})">Stop</button>`;
@@ -2153,25 +3278,77 @@ document.getElementById("fin").innerHTML="<tr><th>Item</th><th>Queue</th><th>Fin
 document.getElementById("r").innerHTML="<tr><th>PID</th><th>Host</th><th>Script</th><th>Queue</th><th>Running for</th><th></th></tr>"+(s.runners.map(r=>`<tr><td>${r.pid}</td><td>${hb('mac')} → ${hb('linux')}</td><td>${esc(r.script)}</td><td>${esc(r.queue||"(chain)")}${r.from_end?' <span class="small muted">from end</span>':""}</td><td>${esc(r.elapsed)}</td><td>${r.paused?'<span class="pill paused">paused</span> ':""}<button onclick="post('/api/${r.paused?"release":"hold"}',{pid:${r.pid}})">${r.paused?"Resume":"Pause"}</button> <button onclick="if(confirm('Stop runner ${r.pid}? The item already on the GPU finishes; no new items start.'))post('/api/stop',{pid:${r.pid}})">Stop</button></td></tr>`).join("")||"<tr><td class=muted>none</td></tr>");
 document.getElementById("l").innerHTML=Object.entries(s.logs).map(([f,L])=>`<div class="muted">${esc(f)}</div><pre>${esc(L.join("\\n"))||"(nothing yet)"}</pre>`).join("");}
 try{const M=document.getElementById("more");M.open=localStorage.getItem("jb-more")==="1";M.addEventListener("toggle",()=>{try{localStorage.setItem("jb-more",M.open?"1":"0")}catch(e){}})}catch(e){}
-load();setInterval(load,15000);setInterval(drawCur,1000);
+async function jq(){try{const t=await (await fetch("/api/jobs_truth")).json();const J=t.jobs||[];
+const st=j=>/paused|cancel|frozen/.test(j.state)?"paused":j.state=="stale"?"bad":"";
+const nf=v=>v==null?"":(+v).toLocaleString(undefined,{maximumFractionDigits:v<10?2:0});
+const met=j=>{const m=j.meter;if(!m)return '<span class="muted">–</span>';const r=m.rate==null?'<span class="muted">no rate yet</span>':m.rate==0?'<span class="muted">0 now</span>':`<b>${nf(m.rate)}</b> ${esc(m.unit||"/h")}`;
+return `${m.total?`${nf(m.done)} / ${nf(m.total)} (${m.pct}%)<br>`:""}${r}${m.rtf?` · RTF ${m.rtf}`:""}${m.rtf_x?` · ${m.rtf_x}x realtime`:""}${m.eta_clock?`<br>ETA <b>${esc(m.eta_clock)}</b> <span class="muted">(${esc(m.eta_txt)})</span>`:""}${m.src?`<br><span class="muted">${esc(m.src)}</span>`:""}${m.note?`<br><span class="muted">${esc(m.note)}</span>`:""}`};
+const off=j=>(j.offload||[]).length?`<div class="muted" style="margin-top:2px">Offload: ${j.offload.map(o=>`${esc(o.host)} ${esc(o.how)}${o.speed?" "+esc(o.speed):""} (${esc(o.why||"")}: <b style="color:${o.ok?"var(--ok)":"var(--warn)"}">${o.ok?"yes":o.ok===false?"no":"?"}</b>)${o.script?` <code>${esc(o.script)}</code>`:""}`).join(" · ")}</div>`:"";
+const since=j=>j.since?new Date(j.since*1000).toLocaleString([], {month:"numeric",day:"numeric",hour:"numeric",minute:"2-digit"}):"";
+const b=(j,a,l,t)=>`<button title="${t||""}" onclick="jqAct(${j.pid},'${a}',${JSON.stringify(j.label).replace(/"/g,"&quot;")},${j.requeue_ok?1:0})">${l}</button>`;
+document.getElementById("jq").innerHTML=`<b>Job queue</b> <span class="muted small">every announced job, in priority order. Order sets which re-queued job starts first; Resume / Pause / Re-queue act on one job only.</span>
+${J.some(j=>/stale|frozen/.test(j.state))?` <button onclick="jqRecheck(0)" title="Re-read every stale job now (pid, children, log, notice), no cache">Recheck all stale</button>`:""}
+<table class="small" style="width:100%;margin-top:4px"><tr><th>#</th><th>Job</th><th>Host</th><th>State</th><th>Rate / ETA</th><th>Why / since</th><th>Order</th><th></th></tr>`+
+J.map((j,i)=>`<tr><td>${j.rank||"–"}</td><td>${esc(j.label)}${off(j)}</td><td>${esc(j.host)}</td><td><span class="pill ${st(j)}">${esc(j.state)}</span>${j.held_mb?` <span class="muted">holds ${(j.held_mb/1024).toFixed(1)} GB</span>`:""}${j.frozen?`<div class="muted">${esc(j.frozen)}</div>`:""}${/stale|frozen/.test(j.state)?`<div><button onclick="jqRecheck(${j.pid})" title="Re-read pid, children, log and notice now">Recheck</button></div>`:""}</td>
+<td style="min-width:11em">${met(j)}</td>
+<td class="muted">${esc((j.reason||"").slice(0,140))}${j.since?" · since "+since(j):""}${j.ready?" · <b>ready</b>":""}</td>
+<td style="white-space:nowrap">${b(j,"top","⇈","Top of the queue")}${b(j,"up","▲","Higher priority")}${b(j,"down","▼","Lower priority")}${b(j,"bottom","⇊","Bottom of the queue")}</td>
+<td style="white-space:nowrap">${/paused/.test(j.state)?b(j,"resume","Resume"):""}${j.state=="running"||j.state=="stale"?b(j,"pause","Pause"):""}${/cancel/.test(j.state)?"":b(j,"requeue","Re-queue","Cancel it now (memory and GPU come back) and start it again when its turn and test come")}</td></tr>`).join("")+
+`</table>${(t.notes||[]).length?`<div class="small muted">${t.notes.map(esc).join(" · ")}</div>`:""}`;}catch(e){document.getElementById("jq").innerHTML="<b>Job queue</b> <span class='bad small'>could not read /api/jobs_truth</span>"}}
+async function jqPost(u,b){const r=await fetch(u,{method:"POST",headers:{"X-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify(b)});if(r.status===403){location.reload();return {}}return r.json()}
+async function jqRecheck(pid){const t=await jqPost("/api/job_recheck",{pid});if(t.error){alert(t.error);return}
+const R=t.rows||[];if(!R.length){alert("No stale jobs right now.");jq();return}
+for(const r of R){if(!r.alive){alert("pid "+r.pid+": "+r.msg);continue}
+if(!r.work_gone){if(pid)alert((r.label||"")+"\\n"+r.msg+(r.frozen?"\\n"+r.frozen:""));continue}
+if(r.requeue_ok&&confirm((r.label||"")+"\\n"+r.msg+"\\n\\nRe-queue it? It is cancelled and starts again when its turn and test come (it skips finished items).")){const x=await jqPost("/api/job_act",{pid:r.pid,act:"requeue"});if(x.error)alert(x.error);continue}
+if(confirm((r.label||"")+"\\n"+r.msg+"\\n\\nMark it finished? The notice is removed and a finished line written; no process is killed.")){const x=await jqPost("/api/job_finish",{pid:r.pid});if(x.error)alert(x.error)}}
+if(!pid){const live=R.filter(r=>r.alive&&!r.work_gone).length;if(live)alert(live+" stale job(s) still have their work process running: "+R.filter(r=>r.alive&&!r.work_gone).map(r=>r.label.slice(0,50)+" ("+r.msg.slice(0,60)+")").join("\\n"))}
+jq()}
+async function jqAct(pid,act,label,safe){
+if(act=="resume"&&!confirm("Resume: "+label+"?"))return;
+if(act=="pause"&&!confirm("Pause: "+label+"? (a pause keeps its memory; Re-queue frees it)"))return;
+let force=false;if(act=="requeue"){if(!confirm("Re-queue: "+label+"?\\nIt is cancelled now and starts again when its turn comes."+(safe?"":"\\n\\nThis job was NOT started as safe to restart: it may redo finished work."))) return;force=!safe;}
+const r=await fetch("/api/job_act",{method:"POST",headers:{"X-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify({pid,act,force})});if(r.status===403){location.reload();return}const j=await r.json();if(j.error)alert(j.error);jq();}
+load();setInterval(load,15000);setInterval(drawCur,1000);jq();setInterval(jq,30000);
+function gheat(p){return p==null?"var(--line)":p<34?"#3ddc97":p<67?"#f0b429":"#ff5d5d"}
+function gspark(h){const b="▁▂▃▄▅▆▇█",v=(h||[]).filter(x=>x!=null);if(!v.length)return"";return v.slice(-24).map(x=>b[Math.min(7,Math.floor(x/12.5))]).join("")}
+function gesc(x){return String(x==null?"":x).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+async function gpus(){try{const g=await (await fetch("/api/gpus")).json();const el=document.getElementById("gpus");if(!el)return;
+const na=(c,k)=>`<span class="gna" title="${gesc((c.na||{})[k]||"not readable")}">—</span>`;
+const cards=(g.cards||[]).map(c=>{const v=(c.hist||[]).filter(x=>x!=null),avg=v.length?Math.round(v.reduce((a,b)=>a+b,0)/v.length):null,mx=v.length?Math.round(Math.max(...v)):null;
+const memp=c.mem_used_gb!=null&&c.mem_total_gb?100*c.mem_used_gb/c.mem_total_gb:null;
+const t=c.temp_c!=null?`<span style="color:${c.temp_c>=85?"#ff5d5d":c.temp_c>=75?"#f0b429":"inherit"}">${Math.round(c.temp_c)}°C${c.temp_is_pkg?" pkg":""}</span>`:na(c,"temp");
+const pw=c.power_w!=null?`${c.power_w}${c.power_max_w?"/"+Math.round(c.power_max_w):""} W`:na(c,"power");
+const use=c.util!=null?`<div class="gbar"><i style="width:${c.util}%;background:${gheat(c.util)}"></i></div><span>${Math.round(c.util)}% <span class="gspark">${gspark(c.hist)}</span></span>`:`<div class="gbar"></div><span>${na(c,"util")}</span>`;
+const mem=memp!=null?`<div class="gbar"><i style="width:${memp}%;background:${gheat(memp)}"></i></div><span>${c.mem_used_gb}/${c.mem_total_gb} GB</span>`
+ :`<span class="gna small" style="grid-column:2/4">${c.mem_used_gb!=null?c.mem_used_gb+" GB in use · ":""}${gesc((c.na||{}).mem||"")}</span>`;
+const fq=c.freq_mhz!=null?` · ${Math.round(c.freq_mhz)}${c.freq_max_mhz?"/"+Math.round(c.freq_max_mhz):""} MHz`:"";
+const pr=(c.procs||[]).slice(0,4).map(p=>gesc(p.label)+(p.mem_gb!=null?" "+p.mem_gb+" GB":"")).join(" · ");
+return `<div class="gcard ${gesc(c.vendor)}"><div class="ghd"><span><b>${gesc(c.name)}</b><span class="muted ghost">${gesc(c.host)}${c.src?" · "+gesc(c.src):""}</span></span><span>${t} · ${pw}</span></div>
+<div class="grow"><span class="muted">use</span>${use}</div><div class="grow"><span class="muted">mem</span>${mem}</div>
+<div class="gproc">${avg!=null?`avg ${avg}% · max ${mx}% (last ${v.length*10}s)`:""}${fq}${(c.na||{}).util&&c.util!=null?" · "+gesc(c.na.util):""}${pr?"<br>"+pr:""}</div></div>`}).join("");
+const hs=(g.hosts||[]).map(h=>`${h.ok?"🟢":"🔴"} ${gesc(h.label)}`).join(" · ");
+el.innerHTML=`<b>GPU now</b> <span class="muted small">every GPU on every machine, any brand · ${hs} · ${gesc(g.at||"warming up")} · — = not readable without sudo or not exposed (hover)</span><div class="gcards">${cards||'<div class="muted small">first sample in about 10 s</div>'}</div>`}catch(e){console.log("gpus",e)}}
+gpus();setInterval(gpus,10000);
 async function comp(){try{const c=await (await fetch("/api/compute")).json();
 const k={"recon":"🟢 recon","other-heavy":"🟠 other (heavy)","other":"⚪ other"};
 const row=(x,m)=>`<tr><td>${k[x.kind]||x.kind}</td><td>${m}</td><td class="small brk">${esc(x.cmd)}</td></tr>`;
-const L=c.linux||{},M=c.mac||{};
+const L=c.linux||{},M=c.mac||{};window.GAME=c.game||null;window.COMP=c;try{ext(c)}catch(e){}try{drawGrid()}catch(e){}try{drawBtns()}catch(e){}
 document.getElementById("comp").innerHTML=`<b>Compute users</b> <span class="muted small">(${esc(c.time||"")} · who is using GPU/CPU on each host; hints only, nothing is stopped automatically)</span>
 ${c.game?`<div style="margin:.4em 0"><span class="pill">🚀 ${esc(c.game.label)}: <b>${c.game.on?"ON (jobs paused)":"off (jobs running)"}</b> · Steam ${c.game.steam?"open":"closed"} · GPU runner ${c.game.runner?"up":"stopped"} ${c.game.on?`<button onclick="gameAct('done')">I'm done: close Steam + resume jobs</button>`:`<button onclick="gameAct('play')">Play: pause jobs + open Steam</button>`}</span></div>`:""}
 ${(c.hints||[]).length?`<div style="margin:.4em 0;color:var(--warn)">${c.hints.map(h=>"⚠ "+esc(h)).join("<br>")}</div>`:`<div class="muted small">No outside jobs competing with recon right now.</div>`}
 ${(c.actions||[]).length?`<div style="margin:.4em 0">${c.actions.map(a=>`<span class="pill">${hb(a.host)} ${esc(a.label)} <button onclick="procAct('${a.id}','close','${esc(a.label)}')">Close</button> <button onclick="procAct('${a.id}','kill','${esc(a.label)}')">Kill</button></span>`).join(" ")}</div>`:""}
 <table><tr><th colspan=3>${hb('linux')} GPU ${L.gpu_util??"?"}% · ${L.gpu_used??"?"} / ${L.gpu_total??"?"} MiB</th></tr>${(L.gpu_apps||[]).map(x=>row(x,x.mem_mib+" MiB")).join("")}
 <tr><th colspan=3>${hb('linux')} top CPU</th></tr>${(L.top||[]).slice(0,5).map(x=>row(x,x.cpu+"%")).join("")}
-<tr><th colspan=3>${hb('mac')} GPU ${M.gpu_util??"?"}% · Ollama: ${esc((M.ollama||[]).join(", ")||"none loaded")}</th></tr>${(M.top||[]).slice(0,5).map(x=>row(x,x.cpu+"%")).join("")}</table>`;}catch(e){}}
+<tr><th colspan=3>${hb('mac')} GPU ${M.gpu_util??"?"}% · Ollama: ${esc((M.ollama||[]).join(", ")||"none loaded")}${(()=>{const h=(((window.OLL||{}).hosts)||[]).find(x=>x.host==="mac"),c=h?(h.clients||[]).map(x=>x.label):[];return c.length?" ← "+esc(c.join("; ")):""})()}</th></tr>${(M.top||[]).slice(0,5).map(x=>row(x,x.cpu+"%")).join("")}</table>`;}catch(e){}}
 function gameAct(mode){if(!confirm(mode==="play"?"Pause the GPU jobs and open Steam on the GPU host?":"Close Steam and resume the GPU jobs?"))return;post("/api/game",{mode}).then(r=>{const o=((r||{}).result||{}).output||(r||{}).error||"";if(o)alert(o);comp();});}
 function procAct(id,mode,label){if(!confirm((mode==="kill"?"KILL (forced; unsaved work is lost): ":"Close: ")+label+"?"))return;post("/api/proc",{id,mode}).then(comp);}
-async function ext(){try{const c=await (await fetch("/api/compute")).json();
+function ext(c){try{
+document.getElementById("exth").style.display=(c.recon_jobs||[]).length?"":"none";
 document.getElementById("ext").innerHTML=(c.recon_jobs||[]).map(j=>{const use=useBars(j,((c.mac||{}).cpus||10));
 return `<tr><td>${j.gain?`<details><summary>${esc(j.job)}</summary><div class="small muted" style="max-width:420px">🎯 ${esc(j.gain)}</div></details>`:esc(j.job)}</td><td style="white-space:nowrap">${hb(j.host)}${j.llm_host?` → ${hb(j.llm_host)} <span class="small muted">LLM</span>`:""}</td><td class="small">${esc(j.detail)}${j.elapsed_s?` · ${secs(j.elapsed_s)}`:""}</td><td>${j.pct!=null?ubar(j.pct)+` <b>${j.pct}%</b>`:'<span class="small muted">running</span>'}${j.left_s!=null?`<div class="small muted" title="${esc(j.eta_basis||"")}">~${secs(j.left_s)} left${j.eta_basis?` · ${esc(j.eta_basis)}`:""}</div>`:""}</td><td>${use}</td></tr>`}).join("")||`<tr><td class="muted small">none</td></tr>`;}catch(e){}}
 // 2026-10-23 (Dan): Ollama on every host, at the top: what is loaded, whether it is generating, and which job is asking.
-async function oll(){try{const o=await (await fetch("/api/ollama")).json();
+async function oll(){try{const o=await (await fetch("/api/ollama")).json();window.OLL=o;try{if(window.LAST_S)drawOne(LAST_S)}catch(e){}
 const S={"generating":["🟢","generating","var(--ok,#1fb35a)"],"busy (loading)":["🟡","loading a model","var(--warn)"],"loaded, idle":["🟡","model loaded, idle","var(--warn)"],"idle":["⚪","no model loaded","var(--muted)"],"unreachable":["🔴","not reachable","var(--bad)"]};
 const busy=o.hosts.filter(h=>h.state==="generating"||h.state==="busy (loading)");
 document.getElementById("oll").innerHTML=`<b>Ollama now</b> <span class="muted small">(${esc(o.time)} · every host, busiest first · read-only)</span>
@@ -2181,7 +3358,6 @@ const mods=h.models==null?"?":h.models.length?h.models.map(m=>`${esc(m.name)} ($
 const cl=(h.clients||[]).map(c=>`${hb(c.from)} ${esc(c.label)}${c.elapsed_s!=null?` <span class="muted small">${secs(c.elapsed_s)}</span>`:""}`).join("<br>")||(h.open?`<span class="muted small">${h.open} open request(s)${h.from_mac?`, ${h.from_mac} from another host`:""}</span>`:'<span class="muted small">no open requests</span>');
 return `<tr><td>${hb(h.host)}</td><td style="white-space:nowrap"><span class="pill" style="border-color:${s[2]};color:${s[2]}">${s[0]} ${s[1]}</span></td><td class="small">${mods}</td><td class="small" style="white-space:nowrap">${h.gpu!=null?`${h.gpu}%`:"?"}${h.gpu_mem?`<div class="muted">${esc(h.gpu_mem)}</div>`:""}${h.runner_cpu?`<div class="muted">runner CPU ${h.runner_cpu}%</div>`:""}</td><td class="small">${cl}</td></tr>`}).join("")}</table>`;}catch(e){}}
 oll();setInterval(oll,10000);
-ext();setInterval(ext,20000);
 comp();setInterval(comp,20000);
 
 </script></body></html>"""
@@ -2204,18 +3380,66 @@ def make_handler(board):
             self.end_headers()
             self.wfile.write(b)
 
+        def _file(self, path):
+            """A local review file for the Reviews page: read only, only under the review root, only for this machine's
+            browser (Host guard in do_GET). Range requests so video can seek. In .html, file:// links to the root are
+            turned into /f/ links so pictures and clips load."""
+            import mimetypes
+            root = board.review_root(); p = os.path.realpath(urllib.parse.unquote(path))
+            if not p.startswith(root) or not os.path.isfile(p):
+                return self._send(404, {"error": "not found"})
+            ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
+            if p.endswith((".html", ".htm")):
+                b = open(p, "rb").read().replace(b"file://" + root.encode(), b"/f" + root.encode())
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+            size = os.path.getsize(p); a, z = 0, size - 1
+            m_ = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            if m_ and (m_.group(1) or m_.group(2)):
+                if m_.group(1): a = int(m_.group(1)); z = min(int(m_.group(2)), size - 1) if m_.group(2) else size - 1
+                else: a = max(0, size - int(m_.group(2)))
+                if a > z or a >= size:
+                    self.send_response(416); self.send_header("Content-Range", f"bytes */{size}"); self.end_headers(); return
+                self.send_response(206); self.send_header("Content-Range", f"bytes {a}-{z}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", ctype); self.send_header("Accept-Ranges", "bytes"); self.send_header("Content-Length", str(z - a + 1)); self.end_headers()
+            try:
+                with open(p, "rb") as f_:
+                    f_.seek(a); left = z - a + 1
+                    while left > 0:
+                        chunk = f_.read(min(1 << 18, left))
+                        if not chunk: break
+                        self.wfile.write(chunk); left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def do_GET(self):
             if self.headers.get("Host", "").split(":")[0] not in ("127.0.0.1", "localhost"):
                 return self._send(403, {"error": "forbidden"})
+            if self.path.startswith("/f/"):
+                return self._file(self.path[2:].split("?")[0])
             if self.path == "/":
                 return self._send(200, PAGE.replace("__TOKEN__", TOKEN).replace("__REDACT__", "true" if board.redact else "false").replace("__HOSTS__", json.dumps(board.hosts())), "text/html; charset=utf-8")
             if self.path.startswith("/archive"):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 return self._send(200, board.archive_page((q.get("from") or [""])[0]), "text/html; charset=utf-8")
             if self.path == "/api/status":
-                return self._send(200, board.status())
+                return self._send(200, board.status_cached())
+            if self.path.split("?")[0] == "/reviews":
+                return self._send(200, board.reviews_served("list=1" in self.path), "text/html; charset=utf-8")
+            if self.path == "/reviews_file":      # the old way: write REVIEWS.html and open the file
+                return self._send(200, board.reviews_page(), "text/html; charset=utf-8")
             if self.path == "/pape":
                 return self._send(200, board.pape_page().replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
+            if self.path.startswith("/temps"):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                h = (q.get("h") or ["24"])[0]
+                return self._send(200, board.temps_page(int(h) if h.isdigit() and 1 <= int(h) <= 720 else 24), "text/html; charset=utf-8")
+            if self.path == "/api/jobs_truth":
+                return self._send(200, board.jobs_truth(apply=False))
+            if self.path == "/api/gpus":
+                return self._send(200, board.gpu_cards())
             if self.path == "/api/compute":
                 return self._send(200, board.compute())
             if self.path == "/api/ollama":
@@ -2245,10 +3469,16 @@ def make_handler(board):
                       "/api/catalog_append": lambda: board.catalog_append(),
                       "/api/proc": lambda: board.proc_action(str(body.get("id", "")), str(body.get("mode", ""))),
                       "/api/game": lambda: board.game(str(body.get("mode", ""))),
+                      "/api/shuffle": lambda: board.shuffle(),
+                      "/api/net_hold": lambda: board.net_hold(str(body.get("mode", ""))),
                       "/api/lane_action": lambda: board.lane_action(int(body.get("i", -1)), int(body.get("k", 0))),
-                      "/api/pape": lambda: board.pape_action(str(body.get("k", "")))}
+                      "/api/pape": lambda: board.pape_action(str(body.get("k", ""))),
+                      "/api/job_act": lambda: board.job_act(int(body.get("pid", 0)), str(body.get("act", "")), bool(body.get("force"))),
+                      "/api/job_recheck": lambda: board.job_recheck(int(body.get("pid", 0) or 0)),
+                      "/api/job_finish": lambda: board.job_finish(int(body.get("pid", 0)))}
             if self.path not in routes:
                 return self._send(404, {"error": "not found"})
+            board._st = (0, None)
             self._send(200, routes[self.path]())
     return H
 
@@ -2266,7 +3496,10 @@ def main():
         cfg["dry_run"] = True
     if a.redact:
         cfg["redact"] = True
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(Board(cfg)))
+    board = Board(cfg)
+    threading.Thread(target=board.keepalive_loop, daemon=True).start()
+    threading.Thread(target=board.jobs_truth_loop, daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(board))
     print(f"job board: http://127.0.0.1:{a.port}/  (token {TOKEN}){'  DRY RUN' if cfg.get('dry_run') else ''}{'  REDACTED' if cfg.get('redact') else ''}", flush=True)
     srv.serve_forever()
 
